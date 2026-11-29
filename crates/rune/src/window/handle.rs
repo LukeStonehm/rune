@@ -154,9 +154,9 @@ impl WindowHandle {
     #[cfg(target_os = "linux")]
     pub(crate) fn request_launch_token(&self) -> Option<winit::event_loop::AsyncRequestSerial> {
         use winit::platform::startup_notify::WindowExtStartupNotify;
-        let window = self.window().ok()?;
-        if !window.has_focus() { return None; }
-        window.request_activation_token().ok()
+        // On Wayland has_focus() means keyboard focus; a pointer- or touch-only seat still
+        // supplies a valid serial. The compositor decides whether that interaction can activate.
+        self.window().ok()?.request_activation_token().ok()
     }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {

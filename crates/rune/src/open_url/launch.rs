@@ -35,11 +35,12 @@ impl Launcher {
 }
 
 impl RuntimeCore {
-    pub(crate) fn launch_token_done(&mut self, serial: AsyncRequestSerial, token: &str) {
-        let Launcher::Wayland { pending, .. } = &mut self.host.link_launcher else { return };
-        let Some(index) = pending.iter().position(|(waiting, _)| *waiting == serial) else { return };
+    /// True only when the host needs a turn to deliver an `open_url_then` callback.
+    pub(crate) fn launch_token_done(&mut self, serial: AsyncRequestSerial, token: &str) -> bool {
+        let Launcher::Wayland { pending, .. } = &mut self.host.link_launcher else { return false };
+        let Some(index) = pending.iter().position(|(waiting, _)| *waiting == serial) else { return false };
         let (_, link) = pending.remove(index);
-        self.launch_link(link, Some(token).filter(|t| !t.is_empty()));
+        self.launch_link(link, Some(token).filter(|t| !t.is_empty()))
     }
 
     /// Destroying the source window can prevent winit from delivering its token reply.
@@ -51,11 +52,11 @@ impl RuntimeCore {
         }
     }
 
-    fn launch_link(&mut self, link: Link, token: Option<&str>) {
+    fn launch_link(&mut self, link: Link, token: Option<&str>) -> bool {
         let result = open_xdg(&link.url, token);
         if let Err(e) = &result { eprintln!("rune: open_url({}): {e}", link.url); }
-        if let Some(f) = link.opened.as_ref().and_then(Opened::take) {
-            self.url_opened(f, result);
-        }
+        let Some(f) = link.opened.as_ref().and_then(Opened::take) else { return false };
+        self.url_opened(f, result);
+        true
     }
 }

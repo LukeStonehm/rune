@@ -636,6 +636,9 @@ pub(in crate::window) const fn decide_handover_failure(
 
 impl Drop for Host {
     fn drop(&mut self) {
+        // A finished secondary host can be removed with its native window still attached.
+        #[cfg(target_os = "linux")]
+        self.app.rt_mut().finish_launches_without_token();
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
     }

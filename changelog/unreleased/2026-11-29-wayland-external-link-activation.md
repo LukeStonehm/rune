@@ -1,1 +1,1 @@
-- Opening a link from a focused Wayland window now passes the originating window's activation token to `xdg-open`, so KDE can bring an already-running browser forward.
+- Opening a link from a Wayland window now passes the originating interaction's activation token to `xdg-open`, so KDE can bring an already-running browser forward. The link still opens if its window closes before the token arrives.

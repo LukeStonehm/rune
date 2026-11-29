@@ -141,9 +141,7 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
-            #[cfg(target_os = "linux")]
-            self.app.rt_mut().finish_launches_without_token();
-            self.win = None;
+            self.drop_native_window();
         }
     }
     fn cancel_menus(&mut self) { self.in_turn(Self::cancel_menus_in_turn) }
@@ -568,7 +566,9 @@ impl Host {
     fn window_event_in_turn(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         #[cfg(target_os = "linux")]
         if let WindowEvent::ActivationTokenDone { serial, token } = event {
-            self.app.rt_mut().launch_token_done(serial, &token.into_raw());
+            if self.app.rt_mut().launch_token_done(serial, &token.into_raw()) {
+                self.drain(event_loop, true);
+            }
             return;
         }
         #[cfg(feature = "frame-profile")]

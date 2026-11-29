@@ -167,7 +167,7 @@ impl Host {
         } else if is_wayland(event_loop) {
             // Wayland has no hidden toplevel: unmap by destroying, recreate on open.
             self.reset_frame_presented();
-            self.win = None;
+            self.drop_native_window();
             self.native_handle.native.ready.store(false, Ordering::Release);
             self.native_handle.native.number.store(0, Ordering::Release);
             let rt = self.app.rt_mut();
@@ -242,12 +242,17 @@ impl Host {
         if let Some(w) = &self.win { w.hide(); }
     }
 
+    /// Once the native window disappears its activation token replies may never reach this host.
+    pub(in crate::window) fn drop_native_window(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.app.rt_mut().finish_launches_without_token();
+        self.win = None;
+    }
+
     /// Gives up the window and the device and surface it drew with, as `hide` does for an app
     /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
     /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
     pub(in crate::window) fn release(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.app.rt_mut().finish_launches_without_token();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
         #[cfg(target_os = "windows")]
@@ -258,7 +263,7 @@ impl Host {
             native.materials.teardown(native.mode.handover_mut());
         }
         self.reset_frame_presented();
-        self.win = None;
+        self.drop_native_window();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
         self.native_handle.native.ready.store(false, Ordering::Release);
