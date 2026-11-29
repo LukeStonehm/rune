@@ -246,6 +246,8 @@ impl Host {
     /// that releases its GPU when closed. The next `open` makes a window, a device and a surface
     /// (an app that sees `AppHandle::window_error` and the window gone can ask for one).
     pub(in crate::window) fn release(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.app.rt_mut().finish_launches_without_token();
         self.reset_frame_hold();
         self.assert_no_live_frame_texture();
         #[cfg(target_os = "windows")]

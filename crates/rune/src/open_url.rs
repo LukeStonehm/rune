@@ -15,6 +15,8 @@
 
 pub(crate) mod incoming;
 pub(crate) mod instance;
+#[cfg(target_os = "linux")]
+pub(crate) mod launch;
 pub(crate) mod scheme;
 
 const MAX_LEN: usize = 8192;
@@ -252,6 +254,8 @@ impl crate::runtime::HostState {
 
 impl crate::runtime::RuntimeCore {
     pub(crate) fn open_urls(&mut self, links: Vec<Link>) {
+        #[cfg(target_os = "linux")]
+        let links = self.host.link_launcher.request(links);
         self.open_urls_with(links, crate::runtime::HostState::open_link);
     }
 
@@ -334,9 +338,18 @@ fn open(url: &str) -> Result<(), OpenUrlError> {
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn open(url: &str) -> Result<(), OpenUrlError> {
+    open_xdg(url, None)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn open_xdg(url: &str, activation: Option<&str>) -> Result<(), OpenUrlError> {
     debug_assert!(!url.starts_with('-'));
     // xdg-open's argument loop rejects `--` as an unknown option; `check` guarantees a scheme prefix.
-    let mut child = std::process::Command::new("xdg-open").arg(url)
+    let mut command = std::process::Command::new("xdg-open");
+    if let Some(token) = activation {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    let mut child = command.arg(url)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .spawn().map_err(|e| OpenUrlError::Failed(e.to_string()))?;
     // Reap it so it doesn't linger as a zombie.

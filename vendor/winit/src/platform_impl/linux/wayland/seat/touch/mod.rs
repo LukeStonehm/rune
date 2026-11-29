@@ -44,6 +44,7 @@ impl TouchHandler for WinitState {
         let scale_factor = {
             let mut window = window.lock().unwrap();
             window.touch_down(id, touch.seat().clone(), serial);
+            window.activation_input = Some((touch.seat().clone(), serial));
             window.scale_factor()
         };
 
@@ -70,7 +71,7 @@ impl TouchHandler for WinitState {
         _: &Connection,
         _: &QueueHandle<Self>,
         touch: &WlTouch,
-        _: u32,
+        serial: u32,
         _: u32,
         id: i32,
     ) {
@@ -93,6 +94,7 @@ impl TouchHandler for WinitState {
             Some(window) => {
                 let mut window = window.lock().unwrap();
                 window.touch_up(id, touch.seat());
+                window.activation_input = Some((touch.seat().clone(), serial));
                 window.scale_factor()
             },
             None => return,

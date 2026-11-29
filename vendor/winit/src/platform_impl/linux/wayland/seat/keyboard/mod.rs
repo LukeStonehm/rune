@@ -45,6 +45,11 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             },
         };
 
+        if let WlKeyboardEvent::Key { serial, .. } = event {
+            if let Some(window) = data.window_id.lock().unwrap().and_then(|id| state.windows.get_mut().get(&id)) {
+                window.lock().unwrap().activation_input = Some((data.seat.clone(), serial));
+            }
+        }
         match event {
             WlKeyboardEvent::Keymap { format, fd, size } => match format {
                 WEnum::Value(format) => match format {

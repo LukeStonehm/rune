@@ -80,6 +80,8 @@ pub struct WindowState {
 
     /// Rune: active touches on the window, for interactive move/resize/menu serials.
     active_touches: ActiveTouches<WlSeat>,
+    /// Seat and serial of the last real input on this window, for xdg_activation_v1.
+    pub(crate) activation_input: Option<(WlSeat, u32)>,
 
     selected_cursor: SelectedCursor,
 
@@ -223,6 +225,7 @@ impl WindowState {
             pointer_constraints,
             pointers: Default::default(),
             active_touches: ActiveTouches::default(),
+            activation_input: None,
             queue_handle: queue_handle.clone(),
             resizable: true,
             scale_factor: 1.,

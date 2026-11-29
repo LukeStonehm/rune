@@ -151,6 +151,13 @@ impl WindowHandle {
     pub(super) fn window(&self) -> Result<Arc<Window>, String> {
         self.native.window.lock().unwrap().upgrade().ok_or_else(|| "window is closed".into())
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_launch_token(&self) -> Option<winit::event_loop::AsyncRequestSerial> {
+        use winit::platform::startup_notify::WindowExtStartupNotify;
+        let window = self.window().ok()?;
+        if !window.has_focus() { return None; }
+        window.request_activation_token().ok()
+    }
     /// macOS CGWindowID for ScreenCaptureKit exclusion; None before registration or after destruction.
     pub fn window_number(&self) -> Option<u32> {
         let _window = self.window().ok()?;

@@ -98,6 +98,8 @@ pub(crate) struct HostState {
     url_scheme_requests: Vec<String>,
     /// True when attached to a live window, overlay or web canvas, not a headless or scripted run.
     pub(crate) open_urls_natively: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) link_launcher: crate::open_url::launch::Launcher,
     /// Pop-up menus asked for (`Tx::popup_menu`) and not yet answered, oldest first.
     pub(in crate::runtime) popups: popup_dispatch::Popups,
     /// Lifecycle state of the in-window fallback pop-up menu delivered to `App::on_popup_menu`.
@@ -216,6 +218,8 @@ impl HostState {
             path_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             open_urls_natively: false,
+            #[cfg(target_os = "linux")]
+            link_launcher: Default::default(),
             popups: Default::default(),
             popup_fallback: Default::default(),
             popup_fallback_seq: 0,

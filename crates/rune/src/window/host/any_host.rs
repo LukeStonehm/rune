@@ -141,6 +141,8 @@ impl AnyHost for Host {
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            #[cfg(target_os = "linux")]
+            self.app.rt_mut().finish_launches_without_token();
             self.win = None;
         }
     }
@@ -564,6 +566,11 @@ impl Host {
     }
 
     fn window_event_in_turn(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "linux")]
+        if let WindowEvent::ActivationTokenDone { serial, token } = event {
+            self.app.rt_mut().launch_token_done(serial, &token.into_raw());
+            return;
+        }
         #[cfg(feature = "frame-profile")]
         let logged = (!matches!(event, WindowEvent::RedrawRequested)).then(crate::frame::live_log::now);
         let is_redraw = matches!(event, WindowEvent::RedrawRequested);
