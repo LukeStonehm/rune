@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -10,34 +10,8 @@ use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 use crate::el::Align;
 use crate::overlay::{Placement, ScreenEdge};
 use crate::platform::layer_shell_machine::activation::TokenPoll;
+use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push_u32, send_msg, u32_at};
 use crate::{KeyPolicy, OverlayOptions};
-
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_ne_bytes());
-}
-
-fn push_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    push_u32(buf, (bytes.len() + 1) as u32);
-    buf.extend_from_slice(bytes);
-    buf.push(0);
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
-}
-
-fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-    let total = 8 + payload.len();
-    let mut msg = Vec::with_capacity(total);
-    push_u32(&mut msg, sender_id);
-    push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-    msg.extend_from_slice(payload);
-    stream.write_all(&msg)
-}
-
-fn u32_at(buf: &[u8], offset: usize) -> u32 {
-    u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
-}
 
 fn str_at(buf: &[u8], offset: usize) -> Option<(String, usize)> {
     let len = u32_at(buf, offset) as usize;
@@ -48,16 +22,6 @@ fn str_at(buf: &[u8], offset: usize) -> Option<(String, usize)> {
     }
     let s = String::from_utf8_lossy(&buf[start..start + len - 1]).into_owned();
     Some((s, start + padded))
-}
-
-fn host_read_once(host: &Connection) {
-    let guard = host.prepare_read().or_else(|| {
-        host.backend().dispatch_inner_queue().ok();
-        host.prepare_read()
-    });
-    if let Some(guard) = guard {
-        guard.read().ok();
-    }
 }
 
 #[derive(Default)]
@@ -122,15 +86,11 @@ fn spawn_counting_compositor(
                     push_u32(&mut p, name);
                     push_str(&mut p, iface);
                     push_u32(&mut p, ver);
-                    if send_msg(&mut server, reg_id, 0, &p).is_err() {
-                        return;
-                    }
+                    send_msg(&mut server, reg_id, 0, &p).ok();
                 }
             } else if sender_id == 1 && opcode == 0 && payload.len() >= 4 {
                 let cb_id = u32_at(&payload, 0);
-                if send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).is_err() {
-                    break;
-                }
+                send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes()).ok();
             } else if registries.contains(&sender_id) && opcode == 0 && payload.len() >= 8 {
                 let Some((iface, after_str)) = str_at(&payload, 4) else {
                     continue;
@@ -144,7 +104,7 @@ fn spawn_counting_compositor(
                 match iface.as_str() {
                     "zwlr_layer_shell_v1" => shell_ids.push(new_id),
                     "wl_seat" => {
-                        let _ = send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes());
+                        send_msg(&mut server, new_id, 0, &7u32.to_ne_bytes()).ok();
                     }
                     "wp_cursor_shape_manager_v1" => cursor_shape_ids.push(new_id),
                     "wl_output" => output_ids.push(new_id),
@@ -159,9 +119,7 @@ fn spawn_counting_compositor(
                 push_u32(&mut cfg, 1);
                 push_u32(&mut cfg, 200);
                 push_u32(&mut cfg, 100);
-                if send_msg(&mut server, layer_id, 0, &cfg).is_err() {
-                    break;
-                }
+                send_msg(&mut server, layer_id, 0, &cfg).ok();
             } else if shell_ids.contains(&sender_id) && opcode == 1 {
                 out.lock().unwrap().shell_destroyed += 1;
             } else if cursor_shape_ids.contains(&sender_id) && opcode == 0 {
@@ -175,9 +133,7 @@ fn spawn_counting_compositor(
             } else if token_ids.contains(&sender_id) && opcode == 3 {
                 let mut done = Vec::new();
                 push_str(&mut done, "shared-token");
-                if send_msg(&mut server, sender_id, 0, &done).is_err() {
-                    break;
-                }
+                send_msg(&mut server, sender_id, 0, &done).ok();
             } else if output_ids.contains(&sender_id) && opcode == 0 {
                 out.lock().unwrap().outputs_released += 1;
             } else if fixes_ids.contains(&sender_id) && opcode == 0 {
@@ -419,5 +375,91 @@ fn global_remove_releases_cached_output_and_rebinds_replacement() -> std::io::Re
     assert_eq!(c.get_registry, 1);
     assert_eq!(c.binds.get("wl_output").copied().unwrap_or(0), 2, "output 5 once, output 9 once");
     assert_eq!(c.outputs_released, 2, "both output 5 (on global_remove) and output 9 (on drop) released");
+    Ok(())
+}
+
+#[test]
+fn rapid_output_rebind_reusing_protocol_id_preserves_released_lookup_for_peer_queue() -> std::io::Result<()> {
+    use crate::platform::layer_shell_machine::readiness::CloseKind;
+
+    let (client, server) = UnixStream::pair()?;
+    let mut server_tx = server.try_clone()?;
+    let (_counts, server_thread) = spawn_counting_compositor(server, false);
+    let Ok(host) = Connection::from_socket(client) else {
+        return Ok(());
+    };
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(host.display().id().as_ptr().cast()).unwrap(),
+    ));
+    let placement = Placement {
+        size: (200.0, 100.0),
+        edge: ScreenEdge::Top,
+        margin: 0.0,
+        align: Align::Start,
+        inset: 0.0,
+    };
+    let options = OverlayOptions::default();
+
+    let mut peer_a = super::super::LayerSurface::new(display, "hotplug-a", placement, false, &options, None, false)
+        .expect("peer a");
+    let mut peer_b = super::super::LayerSurface::new(display, "hotplug-b", placement, false, &options, None, false)
+        .expect("peer b");
+    while (!peer_a.is_configured() || !peer_b.is_configured()) && peer_a.is_live() && peer_b.is_live() {
+        host_read_once(&host);
+        let _ = peer_a.dispatch();
+        let _ = peer_b.dispatch();
+    }
+
+    let out5 = peer_a.globals.output(5).expect("bound output 5");
+    let out5_proto_id = out5.id().protocol_id();
+    drop(out5);
+    let reg_proto_id = peer_a.globals.registry_id().protocol_id();
+    let b_surface_id = peer_b.surface.id().protocol_id();
+    let b_layer_id = peer_b.layer.id().protocol_id();
+
+    // Queue enter(5), leave(5), closed for peer_b alongside GlobalRemove(5), then let peer_a
+    // drain first so SharedGlobals releases output 5 while peer_b's events stay buffered.
+    send_msg(&mut server_tx, b_surface_id, 0, &out5_proto_id.to_ne_bytes())?;
+    send_msg(&mut server_tx, b_surface_id, 1, &out5_proto_id.to_ne_bytes())?;
+    send_msg(&mut server_tx, b_layer_id, 1, &[])?;
+    send_msg(&mut server_tx, reg_proto_id, 1, &5u32.to_ne_bytes())?;
+    host_read_once(&host);
+    assert_eq!(peer_a.dispatch().closed, None);
+
+    // Before peer_b dispatches, compositor deletes out5_proto_id and announces replacement
+    // output 9, which SharedGlobals binds onto the reused protocol_id.
+    send_msg(&mut server_tx, 1, 1, &out5_proto_id.to_ne_bytes())?;
+    let mut new_out = Vec::new();
+    push_u32(&mut new_out, 9);
+    push_str(&mut new_out, "wl_output");
+    push_u32(&mut new_out, 4);
+    send_msg(&mut server_tx, reg_proto_id, 0, &new_out)?;
+    host_read_once(&host);
+    host.backend().dispatch_inner_queue().ok();
+    assert_eq!(peer_a.dispatch().closed, None);
+
+    let out9 = peer_a.globals.output(9).expect("bound replacement output 9");
+    assert_eq!(
+        out9.id().protocol_id(),
+        out5_proto_id,
+        "replacement output 9 must reuse deleted client protocol_id {out5_proto_id}",
+    );
+    assert_eq!(
+        peer_b.globals.released_outputs().lookup(out5_proto_id),
+        Some(5),
+        "binding replacement output 9 must not forget released (proto_id, 5) before peer_b drains",
+    );
+
+    // Peer B now dispatches its buffered pre-release enter/leave/closed and still resolves 5.
+    let b_changes = peer_b.dispatch();
+    assert_eq!(b_changes.closed, Some(CloseKind::OutputGone));
+    assert!(!peer_b.is_live());
+
+    drop(out9);
+    drop(peer_b);
+    drop(peer_a);
+    drop(host);
+    drop(server_tx);
+    server_thread.join().unwrap();
     Ok(())
 }

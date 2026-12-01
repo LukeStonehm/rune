@@ -66,12 +66,15 @@ pub(crate) trait Member {
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate;
     /// Runs `App::on_reopen`; true when it handled the reopen.
     fn reopen_hook(&mut self, has_visible_windows: bool) -> bool;
+    /// Runs `App::on_power` if live.
+    fn power_hook(&mut self, _event: crate::PowerEvent) {}
     /// Shows it in front with the keyboard, as the default reopen.
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.
     fn close_requested(&mut self) {}
-    /// Runs `App::on_quit_request` if live; returns `Some(QuitResponse)` when registered.
-    fn quit_requested(&mut self) -> Option<crate::QuitResponse> { None }
+    /// Runs `App::on_quit_request` / `App::on_quit_request_with_reason` if live; returns
+    /// `Some(QuitResponse)` when registered.
+    fn quit_requested(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
     fn menu(&self, item: &str) -> Result<(), crate::MenuError>;
     fn popup_open(&self) -> bool;
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
@@ -94,9 +97,10 @@ trait DesktopApp {
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse>;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
     fn run_on_close(&mut self);
     fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
+    fn run_on_power(&mut self, event: crate::PowerEvent);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
     fn has_updates(&self) -> bool;
     fn has_compositor(&self) -> bool;
@@ -137,9 +141,10 @@ struct TypedDesktopApp<S: 'static> {
     shared: Arc<Shared<S>>,
     comp: Option<Box<dyn Compositor<S>>>,
     on_close_request: Option<fn(&mut S, &mut crate::Tx) -> crate::CloseResponse>,
-    on_quit_request: Option<fn(&mut S, &mut crate::Tx) -> crate::QuitResponse>,
+    on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     on_close: Option<fn(&mut S, &mut crate::Tx)>,
     on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
+    on_power: Option<crate::power::OnPower<S>>,
 }
 
 impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
@@ -155,10 +160,10 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.rt.update(|s, tx| resp = f(s, tx));
         Some(resp)
     }
-    fn run_on_quit_request(&mut self) -> Option<crate::QuitResponse> {
-        let f = self.on_quit_request?;
+    fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        let hook = self.on_quit_request?;
         let mut resp = crate::QuitResponse::Quit;
-        self.rt.update(|s, tx| resp = f(s, tx));
+        self.rt.update(|s, tx| resp = hook.call(s, reason, tx));
         Some(resp)
     }
     fn run_on_close(&mut self) {
@@ -169,6 +174,9 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         let mut handled = false;
         self.rt.update(|s, tx| handled = f(s, has_visible_windows, tx));
         handled
+    }
+    fn run_on_power(&mut self, event: crate::PowerEvent) {
+        if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
         self.shared.drain(|f| {
@@ -265,8 +273,8 @@ impl Window {
         let own = app.resolve_args(inherited_window_args(args, selected));
         let comp = app.compositor.take();
         let on_frame_encoded = app.on_frame_encoded.take();
-        let (open, keep_running, fit_height, resize_anchor, on_close_request, on_quit_request, on_close, on_reopen) = (
-            app.open, app.keep_running, app.fit_content_height, app.resize_anchor, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen,
+        let (open, keep_running, fit_height, resize_anchor, on_close_request, on_quit_request, on_close, on_reopen, on_power) = (
+            app.open, app.keep_running, app.fit_content_height, app.resize_anchor, app.on_close_request, app.on_quit_request, app.on_close, app.on_reopen, app.on_power,
         );
         let native = std::mem::take(&mut app.macos_window);
         let (chrome, titlebar) = (app.chrome, app.titlebar);
@@ -285,7 +293,7 @@ impl Window {
             attach(&mut rt, playground, &spec, own.playground.clone(), own.variant.clone(), false);
         }
         let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core.clone());
-        let typed = Box::new(TypedDesktopApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_reopen });
+        let typed = Box::new(TypedDesktopApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_reopen, on_power });
         Self::from_app(typed, WindowInit {
             key,
             shared_core,
@@ -324,6 +332,7 @@ impl Window {
             rt.headless_chrome(chrome, titlebar, options.borderless);
             rt.transparent = options.transparent;
             rt.host.set_fit_height(fit_height);
+            rt.host.set_resize_anchor(resize_anchor);
             rt.track_marks = has_comp;
             if key_warnings { rt.commit.enable_key_warnings(); }
         }
@@ -401,7 +410,7 @@ impl Window {
     fn show(&mut self) {
         if self.life.shown() || !self.life.show() { return; }
         // A launcher reveals the frame it kept up to date while hidden; others land their motion.
-        if !self.launcher { self.app.rt_mut().settle_all(); }
+        if !self.launcher { self.app.rt_mut().settle_reveal(); }
         self.publish();
     }
 
@@ -454,6 +463,9 @@ impl Window {
         if let Some(anchor) = self.app.rt_mut().host.window_resize_anchor.take() {
             self.resize_anchor = anchor;
         }
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            self.limits = limits.as_tuple();
+        }
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();
         let Some(request) = rt.host.window_frame.take() else { return };
@@ -462,7 +474,7 @@ impl Window {
         let scale = rt.window_scale();
         let base = self.frame_anim.as_ref().map_or(self.frame, |a| a.to);
         let to = crate::window::frame::snap_anchored(
-            crate::window::frame::target(base, size, request.center, self.visible, self.resize_anchor),
+            crate::window::frame::target(base, size, self.limits.0, request.center, self.visible, self.resize_anchor),
             scale,
             self.resize_anchor,
         );
@@ -555,7 +567,10 @@ impl Member for Window {
                 WakeEvent::Position(_, p) => self.move_to(desktop.to_points(p)),
                 WakeEvent::LogicalPosition(_, (x, y)) => self.move_to((x as f32, y as f32)),
                 WakeEvent::Focus(_) if self.life.shown() => { changes.front = true; changes.keys = true; }
-                WakeEvent::ResizeAnchor(_, anchor) => self.resize_anchor = anchor,
+                WakeEvent::ResizeAnchor(_, anchor) => { self.resize_anchor = anchor; self.app.rt_mut().host.set_resize_anchor(anchor); }
+                WakeEvent::SizeLimits(_, limits) => self.limits = limits.as_tuple(),
+                WakeEvent::AspectRatio(_, _) => {}
+
                 WakeEvent::Frame(_, mut request) => {
                     let rt = self.app.rt_mut();
                     request.spring = (request.animate && !rt.reduced_motion).then_some(crate::tok::motion::DEFAULT);
@@ -657,15 +672,20 @@ impl Member for Window {
         self.app.run_on_reopen(has_visible_windows)
     }
 
+    fn power_hook(&mut self, event: crate::PowerEvent) {
+        if self.life.finished() { return; }
+        self.app.run_on_power(event);
+    }
+
     fn reopen(&mut self) -> Changes {
         let mut changes = Changes::default();
         self.request(WindowRequest::Open(None), &mut changes);
         changes
     }
     fn close_requested(&mut self) { Window::close_requested(self); }
-    fn quit_requested(&mut self) -> Option<crate::QuitResponse> {
+    fn quit_requested(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         if self.life.finished() { return None; }
-        self.app.run_on_quit_request()
+        self.app.run_on_quit_request(reason)
     }
     fn menu(&self, item: &str) -> Result<(), crate::MenuError> { self.menus.fire(item) }
     fn popup_open(&self) -> bool { self.app.rt().popup_menu().is_some() }

@@ -154,6 +154,55 @@ impl HitState {
         }
     }
 
+    /// Every resolved hit and/or drop target at the point, topmost first in paint order, with each
+    /// node listed once even when it has multiple hit rects or appears in both lists.
+    pub(in crate::runtime) fn collect_hits(
+        &self,
+        interactive: bool,
+        drop_targets: bool,
+        mut contains: impl FnMut(NodeId, [f32; 4]) -> bool,
+        mut resolve: impl FnMut(NodeId) -> Option<usize>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut seen = HashSet::default();
+        let mut push = |id: NodeId, r: [f32; 4]| {
+            if contains(id, r)
+                && let Some(i) = resolve(id)
+                && seen.insert(i)
+            {
+                out.push(i);
+            }
+        };
+        match (interactive, drop_targets) {
+            (true, false) => {
+                for &(id, r) in self.hits.iter().rev() {
+                    push(id, r);
+                }
+            }
+            (false, true) => {
+                for &(id, r, _) in self.drop_hits.iter().rev() {
+                    push(id, r);
+                }
+            }
+            (true, true) => {
+                let mut hi = self.hits.len();
+                let mut di = self.drop_hits.len();
+                while hi > 0 || di > 0 {
+                    if hi > 0 && (di == 0 || hi > self.drop_hits[di - 1].2) {
+                        hi -= 1;
+                        let (id, r) = self.hits[hi];
+                        push(id, r);
+                    } else {
+                        di -= 1;
+                        let (id, r, _) = self.drop_hits[di];
+                        push(id, r);
+                    }
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
     /// Whether `id` has any hit rects this frame, and if so whether any passes `contains`.
     #[inline]
     pub(in crate::runtime) fn has_node_hit(&self, id: NodeId, mut contains: impl FnMut(NodeId, [f32; 4]) -> bool) -> Option<bool> {
@@ -167,7 +216,7 @@ impl RuntimeCore {
     /// Node `i`'s edges as drawn this frame (points, x0 y0 x1 y1), or its layout box before
     /// it draws.
     pub(in crate::runtime) fn drawn_edges(&self, i: usize) -> [f32; 4] {
-        self.paint.drawn.get(i).map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+        self.paint.drawn.get(i).map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Window point (x, y) as node `i`'s handlers see it.
@@ -190,7 +239,7 @@ impl RuntimeCore {
     /// `El::scale` and `El::rotate`. From its layout box before it draws.
     pub(crate) fn to_local(&self, i: usize, x: f32, y: f32) -> [f32; 2] {
         let Some(d) = self.paint.drawn.get(i) else {
-            let t = self.tree.nodes[i].target;
+            let t = self.target_box_in_window(i);
             return [x - t[0], y - t[1]];
         };
         let k = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
@@ -294,8 +343,9 @@ impl RuntimeCore {
         }
     }
 
+    #[inline]
     pub(crate) fn is_exiting(&self, id: NodeId) -> bool {
-        matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
+        !self.scene.exiting().is_empty() && matches!(self.scene.phase(id), Some(PresencePhase::Exiting { .. }))
     }
 
     /// The single reachable editor in a textbox. Only resolve descendants on presses;
@@ -345,6 +395,19 @@ impl RuntimeCore {
                 && (j == i || self.tree.nodes[j].above.is_some()
                     || self.tree.nodes[j].handlers.get().is_some_and(crate::el::Handlers::takes_hit)
                     || self.tree.nodes[j].focus.get().is_some_and(|f| f.enabled))
+                && self.authored_opaque(j)
+                && self.node_contains(j, x, y)
+        })
+    }
+
+    /// Whether `(x, y)` falls inside a live, allowed, authored-opaque anchored overlay painted
+    /// after `i` (covering frame 0 of an opacity entrance fade before wheel hits register).
+    pub(super) fn covered_by_overlay_above(&self, i: usize, x: f32, y: f32) -> bool {
+        (i + 1..self.tree.nodes.len()).any(|j| {
+            self.allowed(j)
+                && !self.subtree_exiting(j)
+                && !self.subtree_unmounted(j)
+                && self.tree.nodes[j].above.is_some()
                 && self.authored_opaque(j)
                 && self.node_contains(j, x, y)
         })
@@ -548,11 +611,11 @@ impl RuntimeCore {
             // The cold block the test above read: a held-open tooltip costs nothing to find later.
             if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) { self.hit.help_held = Some(self.tree.nodes[i].id); }
         }
-        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.has_link_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| c.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_link_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }
-        if self.tree.nodes[i].text.as_ref().is_some_and(|t| t.cold.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
+        if self.tree.has_icon_help && self.tree.nodes[i].text.as_ref().and_then(|t| t.cold.get()).is_some_and(|c| c.pills.iter().any(|p| p.bare.as_deref().is_some_and(|b| b.help.is_some()))) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent.is_some() { pinh_clip } else { NO_CLIP };
             self.push_icon_help_hits(i, rect_pt, [c[0] / s, c[1] / s, c[2] / s, c[3] / s], hits_before);
         }

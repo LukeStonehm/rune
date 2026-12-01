@@ -18,7 +18,7 @@ use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, R
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::tooling::{
-    Args, Chrome, FrameTiming, Shot, Trace, crop, die, loop_check, tree_json_core,
+    Args, Chrome, FrameTiming, Shot, Trace, crop, loop_check, tree_json_core,
 };
 
 use super::app::{HeadlessApp, HeadlessRenderArgs};
@@ -69,6 +69,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) start_frame: usize,
     pub(super) frames: usize,
     pub(super) snap_frame: usize,
+    pub(super) tree_frames: Vec<(usize, usize)>,
     pub(super) dt: f64,
     pub(super) shared_core: &'a Arc<SharedCore>,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
@@ -152,7 +153,7 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
     #[inline]
     fn before_acquire(&mut self) {
         let s = &mut *self.state;
-        take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, s.limits);
+        take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, &mut s.limits);
         if !s.idle {
             step_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t, s.scale);
         }
@@ -192,7 +193,9 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         if let Some(asked) = asked {
             s.loop_check.add(self.real_t, self.script_had_events, asked, self.app.rt_mut().loop_checked());
         }
-        if s.args.settle && self.k == s.snap_frame {
+        let settle_frame = self.k == s.snap_frame || s.tree_frames.iter().any(|&(f, _)| f == self.k);
+        if s.args.settle && settle_frame {
+            s.settle_outcome = None;
             if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
                 animating = settled;
             }
@@ -299,9 +302,12 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         self.app.open_popup_headless();
         // As on macOS, a frame change this commit asked for starts with the springs it
         // started, which have shown a step unless they held for the window.
+        if let Some(limits) = self.app.rt_mut().host.window_size_limits.take() {
+            s.limits = limits.as_tuple();
+        }
         if self.app.rt().host.window_frame.is_some() {
             let shown = if self.app.rt_mut().host.fit.take_held() { 0.0 } else { info.dt };
-            take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t - shown, s.limits);
+            take_window_frame(self.app.rt_mut(), &mut s.frame_anim, self.real_t - shown, &mut s.limits);
         }
         s.idle = !info.runtime_animating && s.frame_anim.is_none();
         // Updates, poll and input handlers place too; the latest request this frame wins.
@@ -463,21 +469,31 @@ impl<F: FnMut(FrameShot, Vec<u8>)> FrameHost for HeadlessFrame<'_, '_, F> {
         {
             report_traffic_light_overlaps(self.app.rt(), &lights);
         }
-        if self.k == s.snap_frame
-            && let Some(p) = &s.args.tree
-        {
-            let mut tree = tree_json_core(self.app.rt(), self.real_t);
-            if let Some(placed) = &s.placed { tree["placed"] = placed.clone(); }
-            if let Some(outcome) = s.settle_outcome {
-                let wait_ms = (outcome.wait_ms * 1000.0).round() / 1000.0;
-                tree["settle"] = json!({
-                    "ready": outcome.ready,
-                    "timedOut": outcome.timed_out,
-                    "waitMs": wait_ms,
-                });
+        if let Some(base) = &s.args.tree {
+            let at_snap = self.k == s.snap_frame;
+            let has_extra = s.tree_frames.iter().any(|&(f, _)| f == self.k);
+            if at_snap || has_extra {
+                let mut tree = tree_json_core(self.app.rt(), self.real_t);
+                if let Some(placed) = &s.placed { tree["placed"] = placed.clone(); }
+                if let Some(outcome) = s.settle_outcome {
+                    let wait_ms = (outcome.wait_ms * 1000.0).round() / 1000.0;
+                    tree["settle"] = json!({
+                        "ready": outcome.ready,
+                        "timedOut": outcome.timed_out,
+                        "waitMs": wait_ms,
+                    });
+                }
+                crate::tooling::apply_tree_hook(&mut tree);
+                let text = serde_json::to_string_pretty(&tree).unwrap();
+                if at_snap {
+                    crate::tooling::write_tree_file(base, &text);
+                }
+                for &(frame, idx) in &s.tree_frames {
+                    if frame == self.k {
+                        crate::tooling::write_tree_file(&crate::tooling::tree_at_path(base, idx), &text);
+                    }
+                }
             }
-            let text = serde_json::to_string_pretty(&tree).unwrap();
-            std::fs::write(p, text).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
         }
     }
 }
@@ -488,13 +504,16 @@ fn take_window_frame(
     rt: &mut RuntimeCore,
     anim: &mut Option<crate::window::frame::FrameAnim>,
     start: f64,
-    (min, max): ((f32, f32), Option<(f32, f32)>),
+    limits: &mut ((f32, f32), Option<(f32, f32)>),
 ) {
     use crate::window::frame::{FrameAnim, clamp_size};
+    if let Some(next) = rt.host.window_size_limits.take() {
+        *limits = next.as_tuple();
+    }
     rt.host.fit.take_held();
     let Some(request) = rt.host.window_frame.take() else { return };
     let Some(size) = request.size else { return };
-    let (w, h) = clamp_size(size, min, max);
+    let (w, h) = clamp_size(size, limits.0, limits.1);
     let from = [0.0, 0.0, rt.window_viewport().0, rt.window_viewport().1];
     *anim = Some(FrameAnim::retarget(anim.as_ref(), request.spring, start, from, [0.0, 0.0, w, h]));
 }

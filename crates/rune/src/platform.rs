@@ -2,6 +2,7 @@ pub(crate) mod accent;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod activation;
 pub(crate) mod app_icon;
+pub(crate) mod caret_blink;
 #[cfg(target_os = "linux")]
 pub(crate) mod cpu_frames;
 pub(crate) mod desktop_settings;
@@ -29,6 +30,9 @@ pub(crate) mod layer_shell_machine;
 pub(crate) mod linux_color_scheme;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/launch_policy.rs"]
+pub(crate) mod macos_launch_policy;
 #[cfg(target_os = "macos")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
@@ -49,6 +53,9 @@ pub mod web;
 pub(crate) mod web_math;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/aspect_ratio.rs"]
+pub(crate) mod win32_aspect_ratio;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/backdrop.rs"]
 pub(crate) mod win32_backdrop;

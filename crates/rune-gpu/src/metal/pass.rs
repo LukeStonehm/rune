@@ -24,7 +24,7 @@ use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
 use super::pipeline::{PipelineRaw, RenderPipeline, vertex_slot};
 use super::query::{self, QuerySet};
-use super::resource::{BufferRaw, MetalBuffer, MetalView};
+use super::resource::{BufferRaw, MetalBuffer, MetalView, ViewRaw};
 use super::store::{SWAPS, Store};
 use super::submit::Keep;
 use super::{Obj, send_sync};
@@ -124,6 +124,10 @@ pub(super) struct BoundGroup {
     pub(super) offsets: SmallU32,
 }
 
+/// The index buffer a pass draws from: its store, the storage bound then, the offset into it,
+/// the index kind and an index's size in bytes.
+type IndexBinding = (Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64);
+
 #[derive(Debug)]
 struct VertexSlot {
     store: Arc<Store>,
@@ -145,7 +149,7 @@ pub(crate) struct MetalPass {
     sizes_scratch: SmallU32,
     immediates: Vec<u8>,
     immediates_dirty: bool,
-    index: Option<(Arc<Store>, Arc<BufferRaw>, u64, MTLIndexType, u64)>,
+    index: Option<IndexBinding>,
     vertex: [Option<VertexSlot>; VERTEX_SLOTS],
     /// Bit `i` is set while `vertex[i]` holds a bound buffer.
     vertex_mask: u8,
@@ -158,6 +162,36 @@ pub(crate) struct MetalPass {
 send_sync!(MetalPass);
 
 fn view(view: &wgpu::TextureView) -> &MetalView { view.as_custom::<MetalView>().expect("a Metal texture view") }
+
+fn resolve_lazy_load_op<V>(
+    target: &ViewRaw,
+    mut load_op: wgpu::LoadOp<V>,
+    store_op: wgpu::StoreOp,
+    zero: V,
+) -> wgpu::LoadOp<V> {
+    if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
+        let load = match load_op {
+            wgpu::LoadOp::Clear(_) => LoadKind::Clear,
+            wgpu::LoadOp::Load => LoadKind::Load,
+            wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
+        };
+        let store = match store_op {
+            wgpu::StoreOp::Store => StoreKind::Store,
+            wgpu::StoreOp::Discard => StoreKind::Discard,
+        };
+        let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
+        let mut promote = false;
+        for effect in lazy.step(Event::Attach { sub, load, store }) {
+            if let Effect::PromoteLoadToClear = effect {
+                promote = true;
+            }
+        }
+        if promote {
+            load_op = wgpu::LoadOp::Clear(zero);
+        }
+    }
+    load_op
+}
 
 #[inline]
 fn note_vertex_slot_clobber(metal_slot: usize, vertex_clobbered: &mut u8) {
@@ -195,24 +229,7 @@ impl MetalPass {
             color.setTexture(Some(&target.raw));
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
             if let Some(resolve) = &resolve { color.setResolveTexture(Some(&resolve.raw)); }
-            let mut load_op = attachment.ops.load;
-            if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                let load = match load_op {
-                    wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                    wgpu::LoadOp::Load => LoadKind::Load,
-                    wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                };
-                let store = match attachment.ops.store {
-                    wgpu::StoreOp::Store => StoreKind::Store,
-                    wgpu::StoreOp::Discard => StoreKind::Discard,
-                };
-                let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                for effect in lazy.step(Event::Attach { sub, load, store }) {
-                    if let Effect::PromoteLoadToClear = effect {
-                        load_op = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-                    }
-                }
-            }
+            let load_op = resolve_lazy_load_op(&target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
             match load_op {
                 wgpu::LoadOp::Clear(c) => {
                     color.setLoadAction(MTLLoadAction::Clear);
@@ -249,27 +266,11 @@ impl MetalPass {
             let has_depth = target.format.has_depth_aspect() && target.aspect != wgpu::TextureAspect::StencilOnly;
             let has_stencil = target.format.has_stencil_aspect() && target.aspect != wgpu::TextureAspect::DepthOnly;
             if has_depth {
-                let (mut load_op, store_op) = match ds.depth_ops {
+                let (load_op, store_op) = match ds.depth_ops {
                     Some(ops) => (ops.load, ops.store),
                     None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
                 };
-                if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init && lazy.has_uninit() {
-                    let load = match load_op {
-                        wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                        wgpu::LoadOp::Load => LoadKind::Load,
-                        wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                    };
-                    let store = match store_op {
-                        wgpu::StoreOp::Store => StoreKind::Store,
-                        wgpu::StoreOp::Discard => StoreKind::Discard,
-                    };
-                    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                    for effect in lazy.step(Event::Attach { sub, load, store }) {
-                        if let Effect::PromoteLoadToClear = effect {
-                            load_op = wgpu::LoadOp::Clear(0.0);
-                        }
-                    }
-                }
+                let load_op = resolve_lazy_load_op(&target, load_op, store_op, 0.0);
                 let depth = d.depthAttachment();
                 depth.setTexture(Some(&target.raw));
                 match load_op {
@@ -290,26 +291,8 @@ impl MetalPass {
                     Some(ops) => (ops.load, ops.store),
                     None => (wgpu::LoadOp::Load, wgpu::StoreOp::Store),
                 };
-                if !has_depth
-                    && let Some(tex) = &target.texture
-                    && let Some(lazy) = &tex.lazy_init
-                    && lazy.has_uninit()
-                {
-                    let load = match load_op {
-                        wgpu::LoadOp::Clear(_) => LoadKind::Clear,
-                        wgpu::LoadOp::Load => LoadKind::Load,
-                        wgpu::LoadOp::DontCare(_) => LoadKind::DontCare,
-                    };
-                    let store = match store_op {
-                        wgpu::StoreOp::Store => StoreKind::Store,
-                        wgpu::StoreOp::Discard => StoreKind::Discard,
-                    };
-                    let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-                    for effect in lazy.step(Event::Attach { sub, load, store }) {
-                        if let Effect::PromoteLoadToClear = effect {
-                            load_op = wgpu::LoadOp::Clear(0);
-                        }
-                    }
+                if !has_depth {
+                    load_op = resolve_lazy_load_op(&target, load_op, store_op, 0);
                 }
                 let stencil = d.stencilAttachment();
                 stencil.setTexture(Some(&target.raw));
@@ -432,10 +415,12 @@ impl MetalPass {
                 bytes(&self.raw, s, self.sizes_scratch.as_slice(), slot, &mut self.vertex_clobbered);
             }
         }
-        if std::mem::take(&mut self.immediates_dirty) && !self.immediates.is_empty() {
+        // No more than the layout declares, whatever `set_immediates` wrote past it.
+        let immediates = &self.immediates[..self.immediates.len().min(layout.immediates as usize)];
+        if std::mem::take(&mut self.immediates_dirty) && !immediates.is_empty() {
             for s in 0..2 {
                 if let Some(slot) = layout.stages[s].immediates_buffer {
-                    bytes(&self.raw, s, &self.immediates, slot, &mut self.vertex_clobbered);
+                    bytes(&self.raw, s, immediates, slot, &mut self.vertex_clobbered);
                 }
             }
         }
@@ -513,7 +498,24 @@ impl RenderPassInterface for MetalPass {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
         let next = &pipeline.as_custom::<RenderPipeline>().expect("a Metal render pipeline").raw;
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
-        let Some(state) = &next.state else { return };
+        // A pipeline an error scope caught has no state: the pass draws nothing until a valid one
+        // is set, and the pipeline it would have drawn with is unbound with it, as compute does.
+        let Some(state) = &next.state else {
+            if let Some(prev) = self.pipeline.take() {
+                // The field says what the encoder has bound, so any non-default state the next
+                // valid pipeline would compare against (depth stencil, depth clip) is reset with
+                // it. Metal forbids `setDepthStencilState:nil`, so reset with the cached default.
+                if prev.depth_stencil.is_some() {
+                    let shared = self.rec.lock().shared_arc();
+                    self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
+                    self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+                }
+                if prev.depth_clip != MTLDepthClipMode::Clip {
+                    self.raw.setDepthClipMode(MTLDepthClipMode::Clip);
+                }
+            }
+            return;
+        };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
         self.raw.setRenderPipelineState(state);
         self.raw.setCullMode(next.cull);
@@ -523,7 +525,8 @@ impl RenderPassInterface for MetalPass {
             self.raw.setDepthStencilState(Some(ds));
             self.raw.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
         } else if self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some()) {
-            self.raw.setDepthStencilState(None);
+            let shared = self.rec.lock().shared_arc();
+            self.raw.setDepthStencilState(Some(shared.default_depth_stencil()));
             self.raw.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
         }
         let prev_clip = self.pipeline.as_ref().map_or(MTLDepthClipMode::Clip, |p| p.depth_clip);
@@ -543,7 +546,7 @@ impl RenderPassInterface for MetalPass {
     }
     fn set_bind_group(&mut self, index: u32, group: Option<&DispatchBindGroup>, offsets: &[wgpu::DynamicOffset]) {
         let index = index as usize;
-        if index >= GROUPS { super::unsupported!("bind group {index}") }
+        if index >= GROUPS { return super::unsupported_call!(self.rec.lock().shared_arc(), "bind group {index}") }
         let Some(group) = group else {
             self.groups[index].group = None;
             self.groups[index].offsets.clear();
@@ -626,8 +629,9 @@ impl RenderPassInterface for MetalPass {
     }
     fn set_immediates(&mut self, offset: u32, data: &[u8]) {
         let at = offset as usize;
-        if self.immediates.len() < at + data.len() { self.immediates.resize(at + data.len(), 0); }
-        self.immediates[at..at + data.len()].copy_from_slice(data);
+        let Some(end) = at.checked_add(data.len()).filter(|&end| end <= super::MAX_IMMEDIATE_SIZE as usize) else { return };
+        if self.immediates.len() < end { self.immediates.resize(end, 0); }
+        self.immediates[at..end].copy_from_slice(data);
         self.immediates_dirty = true;
     }
     fn set_blend_constant(&mut self, c: wgpu::Color) {
@@ -663,33 +667,33 @@ impl RenderPassInterface for MetalPass {
                 instances.len(), base_vertex as isize, instances.start as usize)
         }
     }
-    fn draw_mesh_tasks(&mut self, _: u32, _: u32, _: u32) { super::unsupported!("mesh shaders") }
-    fn draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("indirect draws") }
-    fn draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("indirect draws") }
-    fn draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported!("mesh shaders") }
-    fn multi_draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) { super::unsupported!("indirect draws") }
+    fn draw_mesh_tasks(&mut self, _: u32, _: u32, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders") }
+    fn draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
+    fn draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
+    fn draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress) { super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders") }
+    fn multi_draw_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws") }
     fn multi_draw_indexed_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_mesh_tasks_indirect(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("mesh shaders")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders")
     }
     fn multi_draw_indexed_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("indirect draws")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "indirect draws")
     }
     fn multi_draw_mesh_tasks_indirect_count(&mut self, _: &DispatchBuffer, _: wgpu::BufferAddress, _: &DispatchBuffer, _: wgpu::BufferAddress, _: u32) {
-        super::unsupported!("mesh shaders")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "mesh shaders")
     }
     fn insert_debug_marker(&mut self, _: &str) {}
     fn push_debug_group(&mut self, _: &str) {}
     fn pop_debug_group(&mut self) {}
-    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps") }
-    fn begin_occlusion_query(&mut self, _: u32) { super::unsupported!("occlusion queries") }
-    fn end_occlusion_query(&mut self) { super::unsupported!("occlusion queries") }
-    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported!("query sets") }
-    fn end_pipeline_statistics_query(&mut self) { super::unsupported!("query sets") }
-    fn execute_bundles(&mut self, _: &mut dyn Iterator<Item = &DispatchRenderBundle>) { super::unsupported!("render bundles") }
+    fn write_timestamp(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps") }
+    fn begin_occlusion_query(&mut self, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
+    fn end_occlusion_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "occlusion queries") }
+    fn begin_pipeline_statistics_query(&mut self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn end_pipeline_statistics_query(&mut self) { super::unsupported_call!(self.rec.lock().shared_arc(), "query sets") }
+    fn execute_bundles(&mut self, _: &mut dyn Iterator<Item = &DispatchRenderBundle>) { super::unsupported_call!(self.rec.lock().shared_arc(), "render bundles") }
 }

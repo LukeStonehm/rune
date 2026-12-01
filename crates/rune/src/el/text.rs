@@ -63,8 +63,12 @@ impl El {
                 cold.strikes.clear();
                 cold.overlines.clear();
                 cold.span_boxes.clear();
+                cold.no_wrap_ranges.clear();
                 cold.highlights.clear();
                 cold.line_fills.clear();
+                cold.isolates.clear();
+                cold.inline_boxes.clear();
+                cold.inline_anchors.clear();
                 cold.pills.clear();
                 cold.rings.clear();
                 cold.blocks.clear();

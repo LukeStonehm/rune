@@ -13,6 +13,8 @@ use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 #[cfg(any(target_os = "windows", test))]
 use crate::runtime::RuntimeCore;
 use crate::RendererKind;
+#[cfg(target_os = "windows")]
+use crate::window::DriverBridge;
 
 #[cfg(target_os = "windows")]
 use crate::platform::win32::layered::{self, LayeredPresenter, LayeredSeam, RealLayeredSeam};
@@ -506,13 +508,13 @@ impl super::OverlayCore {
         self.shared.failure.lock().unwrap().take();
         self.set_availability_notify(app, super::Availability::Available);
         if !self.animate_reveal {
-            app.rt_mut().settle_all();
+            app.rt_mut().settle_reveal();
         }
         self.dirty = true;
         self.idle = true;
         if self.options.prewarm && !(showing && self.defers_gpu()) {
             app.frame(0.0);
-            app.rt_mut().settle_all();
+            app.rt_mut().settle_reveal();
             app.frame(0.0);
             self.clock.hold(crate::time::now());
             self.publish_regions(app.rt());

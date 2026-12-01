@@ -21,8 +21,8 @@ mod outlines;
 mod pass;
 mod pipelines;
 mod renderer_kind;
-// The kept frame it checks exists only where partial frames do (`damaged`).
-#[cfg(target_os = "windows")]
+// The kept frame it checks exists on every desktop target (`damaged`).
+#[cfg(not(target_arch = "wasm32"))]
 mod pixel_check;
 #[cfg(target_os = "macos")]
 mod prewarm;
@@ -58,6 +58,9 @@ pub(crate) mod surface_alpha;
 pub(crate) mod translucency;
 
 pub mod cpu_boot;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
+pub(crate) use layers::isolated_surfaces;
 pub use loss_latch::GpuLossPolicy;
 
 #[cfg(test)]
@@ -160,20 +163,17 @@ pub use offscreen::write_png;
 pub use rune_core::Blend;
 pub use warmup::warm_gpu;
 pub use warmup::warm_gpu_cache;
-pub use warmup::warm_gpu_with;
+pub use warmup::{prewarm_gpu_with, warm_gpu_with};
 
 /// Rows the first glyph atlas page's texture starts with: a window that shows a few labels holds
 /// 512 KiB of it, not 4 MiB. It doubles as its shelves fill, up to `ATLAS_SIZE` (`prepare`).
 pub(crate) const ATLAS_START_ROWS: u32 = 256;
 
 /// `RUNE_LOOP_CHECK=2` found a picture that differed from the whole frame's (`pixel_check`), so the
-/// process's exit code is 3. Never on macOS and Linux, which have no loop-only frames.
+/// process's exit code is 3.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn loop_pixel_check_failed() -> bool {
-    #[cfg(target_os = "windows")]
-    return pixel_check::failed();
-    #[cfg(not(target_os = "windows"))]
-    false
+    pixel_check::failed()
 }
 
 /// The kinds the frame pass has a pipeline of its own for (`regen_dxbc` compiles each).
@@ -273,7 +273,9 @@ pub struct EffectSite<'a> {
     /// holding sRGB-encoded premultiplied values when `srgb_blend` is true; pass it directly to
     /// `FxRenderer::blur_backdrop` or `FxRenderer::set_layer_backdrop`). Inside an isolated layer
     /// (`in_layer: true`), holds that layer's offscreen target copied at `origin` in window
-    /// coordinates.
+    /// coordinates. Includes `wgpu::TextureUsages::COPY_SRC` so a compositor can copy regions out
+    /// of `backdrop.texture()` with `CommandEncoder::copy_texture_to_texture` during
+    /// `EffectPhase::Backdrop`.
     pub backdrop: Option<&'a wgpu::TextureView>,
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`) for this frame, matching
     /// `clip_alpha_stops` in `CLIP_WGSL` (`[0.0, 0.0]` when no scroller uses `ScrollFade::stops`).
@@ -602,22 +604,28 @@ impl Renderer {
             }
             let (origin, size) = self.target_frame(target);
             // Scissor to the slot's clip rectangle, so a compositor that ignores `clip` still
-            // stays inside its scroll view or clipped ancestor.
+            // stays inside its scroll view or clipped ancestor. Inside an inline scope, whose
+            // clip is the scissor already set (`draw_layer_range`), both apply: a slot under a
+            // rounded ancestor keeps only that mask in `clip`, its rectangular cut on the scope.
             let c = instance.clip;
             let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
-            let (x0, y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-            let (x1, y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
+            let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
+            let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
+            let outer = pass.scissor();
+            if let Some([ox, oy, ow, oh]) = outer {
+                (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+            }
             if x1 <= x0 || y1 <= y0 { continue; }
             let backdrop = if instance.params[0] != 0.0 {
                 pass.split_for_backdrop(self, *at, instance, format, origin, size, target.is_some(), hook)
             } else {
                 None
             };
-            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            pass.set_scissor(Some([x0, y0, x1 - x0, y1 - y0]), size);
             hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
                 opacity: instance.fill[3], format, origin, size, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
             pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-            pass.set_scissor(pass.scissor(), size);
+            pass.set_scissor(outer, size);
         }
         self.draw_instances(pass, format, cursor..range.end, target);
     }

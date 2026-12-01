@@ -129,6 +129,8 @@ pub struct TextEdit {
     revealed: bool,
     /// Mirrors the field's `El::single_line()`; the runtime sets it before each edit.
     line_mode: LineMode,
+    /// Mirrors the field's `El::max_len`: the most characters the text may hold (`replace`).
+    max_len: Option<usize>,
     /// Opt-in macOS code-editor mode: plain `Home`/`End` move to the current visual line's edges
     /// instead of the document's ends. Off by default.
     line_home_end: bool,
@@ -300,6 +302,7 @@ impl TextEdit {
             secure: false,
             revealed: false,
             line_mode: LineMode::Default,
+            max_len: None,
             line_home_end: false,
             rich: false,
             allowed_marks: None,
@@ -778,6 +781,8 @@ impl TextEdit {
         self.anchor = b;
         self.focus = b;
         self.secondary.clear();
+        // An app may have replaced `text` under the marks this snaps out of.
+        self.sync_invariants();
         self.snap_to_pills();
         self.typing = Typing::Inherited;
         self.column = Column::Free;
@@ -791,6 +796,8 @@ impl TextEdit {
         self.anchor = Self::clamp_char_boundary(&self.text, anchor);
         self.focus = Self::clamp_char_boundary(&self.text, focus);
         self.secondary.clear();
+        // An app may have replaced `text` under the marks this snaps out of.
+        self.sync_invariants();
         self.snap_to_pills();
         self.typing = Typing::Inherited;
         self.column = Column::Free;
@@ -824,6 +831,8 @@ impl TextEdit {
             return;
         }
         self.sync_invariants();
+        // The pill replaces one range: extra carets would be left pointing into it.
+        self.clear_extra_carets();
         self.break_history_group();
         let before = self.snapshot();
         let a = Self::clamp_char_boundary(&self.text, range.start.min(range.end));
@@ -922,6 +931,8 @@ impl TextEdit {
 
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod max_len_tests;
 #[cfg(test)]
 mod pill_copy_tests;
 #[cfg(test)]

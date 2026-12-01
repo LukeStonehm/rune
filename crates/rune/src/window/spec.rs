@@ -3,6 +3,7 @@ use crate::{App, AppSpec};
 
 mod display;
 mod erased;
+mod limits;
 mod options;
 
 pub use display::{Display, ResizeAnchor, ResizeEdge, RunOptions, WindowPlacement};
@@ -10,14 +11,32 @@ pub use erased::{AnyWindowSpec, open_window};
 pub use options::{ConfiguredWindowOptions, MacColorSpace, MacWindowOptions, WindowOptions, WindowsWindowOptions};
 
 pub(crate) use display::{OpenAs, PlaceRequest};
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use display::macos_visible_frame_to_work_area;
 #[cfg(test)]
 pub(crate) use display::native_bounds_for;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use erased::take_opened;
 pub(crate) use erased::{flatten, validate};
+pub(crate) use limits::WindowSizeLimits;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use limits::{SizeLimitOp, plan_size_limit_ops};
 #[cfg(test)]
 pub(crate) use options::needs_no_redirection_bitmap;
-pub(crate) use options::normalize_represented_file;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) use options::apply_unix_app_id;
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
+pub(crate) use options::effective_app_id;
+pub(crate) use options::{normalize_app_id, normalize_represented_file, sanitize_aspect_ratio};
+#[cfg(target_os = "macos")]
+pub(crate) use options::{
+    LAUNCHER_PANEL_COLLECTION_BEHAVIOR, MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS,
+    MAC_COLLECTION_CAN_JOIN_ALL_SPACES, MAC_COLLECTION_FULL_SCREEN_AUXILIARY,
+    MAC_COLLECTION_IGNORES_CYCLE, MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE, MAC_COLLECTION_STATIONARY,
+    OVERLAY_PANEL_COLLECTION_BEHAVIOR, RejoinAction, rejoin_spaces_action,
+    sanitize_collection_behavior,
+};
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use options::{represented_file_title, represented_path_is_dir};
 
@@ -107,8 +126,29 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         resize_anchor(anchor: crate::ResizeAnchor);
+        /// Keep this window's content area at `ratio = (width, height)` during user resizes,
+        /// like [`App::aspect_ratio`].
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+        ///     .aspect_ratio((9.0, 19.5));
+        /// let _ = spec;
+        /// ```
+        aspect_ratio(ratio: (f32, f32));
         /// Ask a tiling window manager to float this window when it opens, like `App::float_on_open`.
         float_on_open();
+        /// Override this window's Wayland `app_id` and X11 `WM_CLASS`, like [`App::app_id`].
+        /// Falls back to [`crate::set_app_id`] when unset or blank. Ignored on non-Linux platforms.
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, WindowSpec, el};
+        ///
+        /// let _spec = WindowSpec::new("chooser", AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
+        ///     .app_id("io.example.Main.FileChooser");
+        /// ```
+        app_id(id: impl Into<String>);
         /// Open this window without taking focus from the window that has it, such as a window a
         /// tab is dragged into while the press stays with its strip. A later `open` or `focus`
         /// activates it.
@@ -296,6 +336,17 @@ impl<S: 'static> WindowSpec<S> {
         ///     });
         /// ```
         on_quit_request(f: fn(&mut S, &mut crate::Tx) -> crate::QuitResponse);
+        /// Like [`App::on_quit_request_with_reason`](crate::App::on_quit_request_with_reason).
+        ///
+        /// ```no_run
+        /// use rune::{AppSpec, QuitReason, QuitResponse, WindowSpec, el};
+        ///
+        /// let _window = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 320.0), || true, |_, _| el()))
+        ///     .on_quit_request_with_reason(|dirty, reason, _| {
+        ///         if reason == QuitReason::SessionEnd || !*dirty { QuitResponse::Quit } else { QuitResponse::Defer }
+        ///     });
+        /// ```
+        on_quit_request_with_reason(f: fn(&mut S, crate::QuitReason, &mut crate::Tx) -> crate::QuitResponse);
         /// Runs whenever this window closes, like `App::on_close`.
         on_close(f: fn(&mut S, &mut crate::Tx));
         /// Runs in this window when the app starts to quit, like `App::on_quit`.
@@ -304,6 +355,8 @@ impl<S: 'static> WindowSpec<S> {
         turn_scope(enter: fn(&mut S), leave: fn(&mut S));
         /// Runs when the app is reopened, like `App::on_reopen`.
         on_reopen(f: fn(&mut S, bool, &mut crate::Tx) -> bool);
+        /// Runs when the system sleeps, wakes, or locks/unlocks the screen, like [`App::on_power`].
+        on_power(f: fn(&mut S, crate::PowerEvent, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.
         on_open_url(f: fn(&mut S, &str, &mut crate::Tx));
         /// Receives files opened with the app, like [`App::on_open_files`].
@@ -319,6 +372,9 @@ impl<S: 'static> WindowSpec<S> {
         on_open_files(f: fn(&mut S, &[std::path::PathBuf], &mut crate::Tx));
         /// Runs on the UI thread each time the native window is created, like `App::on_window`.
         on_window(f: impl FnMut(&crate::WindowHandle) + 'static);
+        /// Runs synchronously on the UI thread immediately before the native window is destroyed
+        /// or released, symmetric 1:1 with `on_window`, like [`App::on_window_released`].
+        on_window_released(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Called on the event thread after the first frame is ready, once per native creation.
         on_ready(f: impl FnMut(&crate::WindowHandle) + 'static);
         /// Hears this window's applied content size, scale, output presence, and
@@ -421,8 +477,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Opt into wide-color extended-range linear sRGB output on macOS (`Rgba16Float` with
         /// `kCGColorSpaceExtendedLinearSRGB`), like [`App::wide_color`]. Off by default.
         wide_color(enabled: bool);
-        /// Controls swap-chain display sync on macOS (`CAMetalLayer.displaySyncEnabled`, default
-        /// `true`), like [`App::vsync`]. Ignored on Windows, Linux, iOS, Android, and the web.
+        /// Controls swap-chain vsync on desktop platforms (macOS, Windows, Linux/BSD; default
+        /// `true`), like [`App::vsync`]. Ignored on iOS, Android, and the web.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};

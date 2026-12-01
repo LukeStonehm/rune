@@ -30,7 +30,7 @@ use super::{Obj, Shared, builtin, send_sync};
 
 #[derive(Debug)]
 pub(crate) enum ShaderModule {
-    Naga(Ir),
+    Naga(Box<Ir>),
     /// A precompiled library, or why Metal refused it, and its entry points' workgroup sizes.
     Library { library: Result<Obj<dyn MTLLibrary>, String>, entries: Vec<(String, [u32; 3])> },
 }
@@ -93,11 +93,8 @@ impl Ir {
     pub(super) fn new(shared: &Shared, label: &str, source: &str, checks: wgpu::ShaderRuntimeChecks) -> Self {
         let hash = source_hash(source);
         let ir = Ir { label: label.into(), source: source.into(), hash, parsed: OnceLock::new(), checks };
-        if !builtin::known(&hash)
-            && let Err(error) = ir.try_parsed()
-            && !shared.capture_error(wgpu::ErrorFilter::Validation, error.clone())
-        {
-            panic!("{error}");
+        if !builtin::known(&hash) && let Err(error) = ir.try_parsed() {
+            shared.report(wgpu::ErrorFilter::Validation, error.clone());
         }
         ir
     }
@@ -108,7 +105,7 @@ impl Ir {
         ir
     }
 
-    fn try_parsed(&self) -> Result<&(naga::Module, naga::valid::ModuleInfo), String> {
+    pub(super) fn try_parsed(&self) -> Result<&(naga::Module, naga::valid::ModuleInfo), String> {
         self.parsed
             .get_or_init(|| {
                 let (label, source) = (&self.label, &self.source);
@@ -125,11 +122,6 @@ impl Ir {
 
     fn parsed(&self) -> &(naga::Module, naga::valid::ModuleInfo) {
         self.try_parsed().unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    pub(super) fn parts(&self) -> (&naga::Module, &naga::valid::ModuleInfo) {
-        let (module, info) = self.parsed();
-        (module, info)
     }
 
     #[cfg(test)]
@@ -154,7 +146,7 @@ fn source_hash(source: &str) -> blake3::Hash {
 impl ShaderModule {
     pub(crate) fn new(shared: &Shared, desc: wgpu::ShaderModuleDescriptor<'_>, checks: wgpu::ShaderRuntimeChecks) -> Self {
         let wgpu::ShaderSource::Wgsl(source) = desc.source else { super::unsupported!("shaders other than WGSL") };
-        ShaderModule::Naga(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks))
+        ShaderModule::Naga(Box::new(Ir::new(shared, desc.label.unwrap_or("shader"), &source, checks)))
     }
 
     pub(crate) fn passthrough(shared: &Shared, desc: &wgpu::ShaderModuleDescriptorPassthrough<'_>) -> Self {
@@ -280,7 +272,9 @@ pub(super) fn translate(ir: &Ir, point: &Point<'_>, resources: &msl::EntryPointR
         binding_array_length_map: Default::default(),
     };
     let (source, translated) = msl::write_string(&module, &info, &options, &pipeline).map_err(|e| format!("{name}: MSL: {e:?}"))?;
-    let function = translated.entry_point_names[0].as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
+    let function = translated.entry_point_names.first()
+        .ok_or_else(|| format!("{name}: no translated entry point"))?
+        .as_ref().map_err(|e| format!("{name}: {e}"))?.clone();
     // The sizes buffer holds one length per global that needs it, in global order, as naga reads it.
     let sized = module.global_variables.iter()
         .filter(|(_, g)| matches!(g.space, naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. }))

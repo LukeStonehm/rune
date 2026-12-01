@@ -51,6 +51,7 @@ pub use web::{GpuFallback, GpuFallbackStage};
 pub(crate) use config::{ambient_period_from_fps, normalize_wheel_line, RuntimeConfig};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use hooks::TurnScope;
+pub(crate) use quit_request::QuitRequestHook;
 pub(crate) use requests::{window_request_order, Activation, Shared, SharedCore, WindowRequest, WindowRequests};
 pub(crate) use web::OnGpuFallback;
 #[cfg(target_arch = "wasm32")]
@@ -90,13 +91,14 @@ pub struct App<S: 'static> {
     pub(crate) standard_menus: bool,
     pub(crate) keep_running: bool,
     pub(crate) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
-    pub(crate) on_quit_request: Option<fn(&mut S, &mut Tx) -> QuitResponse>,
+    pub(crate) on_quit_request: Option<QuitRequestHook<S>>,
     pub(crate) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(crate) on_quit: Option<fn(&mut S, &mut Tx)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) turn_scope: Option<TurnScope<S>>,
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
+    pub(crate) on_power: Option<crate::power::OnPower<S>>,
     pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) shared: Arc<Shared<S>>,
@@ -106,6 +108,7 @@ pub struct App<S: 'static> {
     pub(crate) has_overlays: bool,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     pub(crate) on_window: Option<OnWindow>,
+    pub(crate) on_window_released: Option<OnWindow>,
     pub(crate) on_ready: Option<OnWindow>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_window_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
@@ -127,6 +130,7 @@ pub struct App<S: 'static> {
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) keep_layout: Option<Box<dyn FnMut(crate::LayoutSeed)>>,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[allow(clippy::type_complexity)]
     pub(crate) same_tab_router: Option<Box<dyn Fn(&str) -> bool>>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) on_gpu_fallback: Option<OnGpuFallback>,
@@ -147,6 +151,8 @@ pub struct App<S: 'static> {
     pub(crate) full_viewport: bool,
     pub(crate) fit_content_height: bool,
     pub(crate) resize_anchor: crate::ResizeAnchor,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) aspect_ratio: Option<(f32, f32)>,
     pub(crate) web_document: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
@@ -155,6 +161,9 @@ pub struct App<S: 'static> {
     #[cfg(target_arch = "wasm32")]
     pub(crate) late_font_urls: Vec<String>,
     pub(crate) float_on_open: bool,
+    /// `App::app_id`: per-window Wayland `app_id` / X11 `WM_CLASS` override; falls back to `rune::set_app_id`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) app_id: Option<String>,
     /// `App::open_inactive`: the first open leaves focus where it is.
     pub(crate) open_inactive: bool,
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
@@ -199,6 +208,7 @@ impl<S: 'static> App<S> {
             turn_scope: None,
             on_rest: None,
             on_reopen: None,
+            on_power: None,
             on_open_url: None,
             on_open_files: None,
             shared,
@@ -208,6 +218,7 @@ impl<S: 'static> App<S> {
             has_overlays: false,
             windows: Vec::new(),
             on_window: None,
+            on_window_released: None,
             on_ready: None,
             #[cfg(not(target_arch = "wasm32"))]
             on_window_geometry: None,
@@ -238,12 +249,14 @@ impl<S: 'static> App<S> {
             full_viewport: false,
             fit_content_height: false,
             resize_anchor: crate::ResizeAnchor::TopLeft,
+            aspect_ratio: None,
             web_document: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]
             late_font_urls: Vec::new(),
             float_on_open: false,
+            app_id: None,
             open_inactive: false,
             open_as: crate::windows::OpenAs::Normal,
             runtime: RuntimeConfig::default(),
@@ -288,7 +301,9 @@ impl<S: 'static> App<S> {
 
     /// Adds an ordinary window with its own state type to this app's event loop, such as a
     /// settings window beside the main one. `spec.options` applies (`visible: false` creates it
-    /// hidden; `App::windowless` on its app defers creation), and either handle opens it later.
+    /// hidden, or defers native creation until the first show on Wayland where there is no hidden
+    /// toplevel; `App::windowless` on its app defers creation everywhere), and either handle opens
+    /// it later.
     /// Focus, input, clocks and redraws stay with each window; quitting, the Dock icon and
     /// accessory mode stay with the process.
     ///

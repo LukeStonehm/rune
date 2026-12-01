@@ -341,11 +341,10 @@ pub(crate) fn keyboard(
     event: &winit::event::KeyEvent,
     mods: ModifiersState,
     unhandled: Option<Unhandled>,
+    suppress_logical: bool,
 ) -> bool {
     let pressed = event.state == ElementState::Pressed;
-    // A release's logical key only matters to `on_key_up` handlers. Media keys stay hidden
-    // unless the runtime opted in (`App::media_keys`), so opt-out apps see no new keys.
-    let logical = (pressed || rt.wants_key_up())
+    let logical = (!suppress_logical && (pressed || rt.wants_key_up()))
         .then(|| map_key_event(event, mods))
         .flatten()
         .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
@@ -353,7 +352,7 @@ pub(crate) fn keyboard(
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
-    let text = platform_text(event);
+    let text = (!suppress_logical).then(|| platform_text(event)).flatten();
     let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
     keyboard_core(
         rt,
@@ -365,7 +364,7 @@ pub(crate) fn keyboard(
             mods: map_mods(mods),
             pressed,
             repeat: event.repeat,
-            unhandled,
+            unhandled: (!suppress_logical).then_some(unhandled).flatten(),
             text,
             consumed_mods,
         },
@@ -568,15 +567,29 @@ pub(crate) fn ime_core(rt: &mut RuntimeCore, select: Option<Range<usize>>, ime: 
     rt.ime(ime);
 }
 
-/// Host-side record of what was last sent to the native window's input method, so unchanged
-/// frames don't re-submit the cursor area. On Wayland each `set_ime_cursor_area` commits
-/// `zwp_text_input_v3`, which prompts a `done` reply and wakes the window for another frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) enum ImeSync {
+enum ImeAllowed {
     #[default]
     Disabled,
     Enabled { sent: Option<([f32; 4], f32)> },
+}
+
+/// Host-side IME sync state (avoiding redundant Wayland `zwp_text_input_v3` commits) and
+/// pending dead-key tracking for one window or overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ImeSync {
+    allowed: ImeAllowed,
+    /// Last IME purpose published to the host window, or `None` when unknown after `clear()`.
+    purpose: Option<crate::ImePurpose>,
+    dead_key: super::dead_key::State,
+}
+
+impl Default for ImeSync {
+    fn default() -> Self {
+        Self { allowed: ImeAllowed::Disabled, purpose: Some(crate::ImePurpose::Normal), dead_key: Default::default() }
+    }
 }
 
 /// Native window IME calls needed for one frame or focus sync.
@@ -585,56 +598,57 @@ pub(crate) enum ImeSync {
 pub(crate) struct ImeStep {
     pub(crate) cancel: bool,
     pub(crate) set_allowed: Option<bool>,
+    pub(crate) set_purpose: Option<crate::ImePurpose>,
     pub(crate) cursor_area: Option<[f32; 4]>,
 }
 
 impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn is_enabled(self) -> bool {
-        matches!(self, Self::Enabled { .. })
-    }
+    pub(crate) fn is_enabled(self) -> bool { matches!(self.allowed, ImeAllowed::Enabled { .. }) }
 
-    /// Clears host IME state when the window disables IME directly (focus loss, hide, creation).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn clear(&mut self) {
-        *self = Self::Disabled;
+        let purpose = (self.purpose == Some(crate::ImePurpose::Normal)).then_some(crate::ImePurpose::Normal);
+        *self = Self { allowed: ImeAllowed::Disabled, purpose, dead_key: Default::default() };
     }
 
-    /// Drops the last-sent cursor area while keeping the current enabled state, so the next sync
-    /// resends it (for example after `Ime::Enabled` when Wayland's `text_input` enters after
-    /// `set_ime_allowed(true)` already ran).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn step_dead_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        self.dead_key.step_winit(event)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_dead_key_parts(&mut self, logical: &winit::keyboard::Key, text: Option<&str>, pressed: bool, repeat: bool) -> bool {
+        let has_printable = text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control));
+        let ev = super::dead_key::classify(logical, has_printable, pressed, repeat);
+        super::dead_key::step(&mut self.dead_key, ev).into_iter().any(|e| e == super::dead_key::Effect::SwallowEscape)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn reset_dead_key(&mut self) { self.dead_key.reset(); }
+
+    /// Drops the last-sent cursor area while keeping the current enabled state.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn invalidate_area(&mut self) {
-        if let Self::Enabled { sent } = self {
-            *sent = None;
-        }
+        if let ImeAllowed::Enabled { sent } = &mut self.allowed { *sent = None; }
     }
 
     /// Advances host IME state for one sync and returns the window calls to issue.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step(
-        &mut self,
-        reset: bool,
-        area: Option<[f32; 4]>,
-        secure_focus: bool,
-        focused: bool,
-        scale: f32,
-    ) -> ImeStep {
+    pub(crate) fn step(&mut self, reset: bool, area: Option<[f32; 4]>, purpose: crate::ImePurpose, secure_focus: bool, focused: bool, scale: f32) -> ImeStep {
         let allowed = area.is_some() && !secure_focus && focused;
-        let set_allowed = if reset || allowed != self.is_enabled() {
-            *self = if allowed { Self::Enabled { sent: None } } else { Self::Disabled };
-            Some(allowed)
-        } else {
-            None
-        };
-        let cursor_area = match (self, area) {
-            (Self::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => {
-                *sent = Some((a, scale));
-                Some(a)
-            }
+        let changed = reset || allowed != self.is_enabled();
+        if changed || !focused { self.dead_key.reset(); }
+        let set_allowed = changed.then(|| {
+            self.allowed = if allowed { ImeAllowed::Enabled { sent: None } } else { ImeAllowed::Disabled };
+            allowed
+        });
+        let set_purpose = (allowed && self.purpose != Some(purpose)).then(|| { self.purpose = Some(purpose); purpose });
+        let cursor_area = match (&mut self.allowed, area) {
+            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => { *sent = Some((a, scale)); Some(a) }
             _ => None,
         };
-        ImeStep { cancel: reset, set_allowed, cursor_area }
+        ImeStep { cancel: reset, set_allowed, set_purpose, cursor_area }
     }
 }
 
@@ -642,6 +656,11 @@ impl ImeSync {
 /// runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn ime(rt: &mut RuntimeCore, window: &Window, ime_state: &mut ImeSync, ime: WIme) {
+    ime_state.reset_dead_key();
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    if matches!(ime, WIme::Preedit(..) | WIme::Commit(_)) {
+        window.reset_dead_keys();
+    }
     if matches!(ime, WIme::Enabled | WIme::Disabled) {
         ime_state.invalidate_area();
     }
@@ -707,7 +726,17 @@ pub(crate) fn pointer_cancel(
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn ime_sync_step(rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) -> ImeStep {
     let (reset, area) = ime_sync_state(rt);
-    ime_state.step(reset, area, rt.has_secure_focus(), focused, rt.window_scale())
+    ime_state.step(reset, area, rt.edit.ime_purpose, rt.has_secure_focus(), focused, rt.window_scale())
+}
+
+/// Maps Rune's [`ImePurpose`](crate::ImePurpose) to winit's `ImePurpose`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn winit_ime_purpose(purpose: crate::ImePurpose) -> winit::window::ImePurpose {
+    match purpose {
+        crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
+        crate::ImePurpose::Password => winit::window::ImePurpose::Password,
+        crate::ImePurpose::Terminal => winit::window::ImePurpose::Terminal,
+    }
 }
 
 /// Maps Rune's active `OptionAsAlt` mode and IME allowance to winit's macOS `OptionAsAlt`.
@@ -728,15 +757,51 @@ pub(crate) fn winit_option_as_alt(
     }
 }
 
+/// Ordered native window IME calls produced by [`sync_ime`] for one [`ImeStep`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum ImeOp {
+    Cancel,
+    SetAllowed(bool),
+    SetPurpose(crate::ImePurpose),
+    SetCursorArea([f32; 4]),
+}
+
+/// Expands `step` into the host window IME calls to issue, given whether IME was already enabled
+/// before `step`. Enabling from a disabled state skips a redundant `set_ime_allowed(false)`,
+/// while resetting an already-enabled session (for example switching between editable fields)
+/// still toggles `false -> true` to drop any prior composition.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime_ops(was_enabled: bool, step: ImeStep) -> crate::machine::Effects<ImeOp> {
+    let mut ops = crate::machine::Effects::none();
+    if step.cancel { ops.push(ImeOp::Cancel); }
+    if let Some(allowed) = step.set_allowed {
+        if !allowed || was_enabled { ops.push(ImeOp::SetAllowed(false)); }
+        if allowed {
+            if let Some(purpose) = step.set_purpose { ops.push(ImeOp::SetPurpose(purpose)); }
+            ops.push(ImeOp::SetAllowed(true));
+        }
+    } else if let Some(purpose) = step.set_purpose {
+        ops.push(ImeOp::SetPurpose(purpose));
+    }
+    if let Some(a) = step.cursor_area { ops.push(ImeOp::SetCursorArea(a)); }
+    ops
+}
+
 /// Synchronizes a window's OS IME allowance, cursor area, and published text with the runtime.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut ImeSync, focused: bool) {
+    let was_enabled = ime_state.is_enabled();
     let step = ime_sync_step(rt, ime_state, focused);
     let ime_allowed = ime_state.is_enabled();
-    if step.cancel { crate::platform::ime::cancel(window); }
-    if let Some(allowed) = step.set_allowed {
-        window.set_ime_allowed(false);
-        if allowed { window.set_ime_allowed(true); }
+    let mut cursor_area = None;
+    for op in ime_ops(was_enabled, step) {
+        match op {
+            ImeOp::Cancel => crate::platform::ime::cancel(window),
+            ImeOp::SetAllowed(allowed) => window.set_ime_allowed(allowed),
+            ImeOp::SetPurpose(purpose) => window.set_ime_purpose(winit_ime_purpose(purpose)),
+            ImeOp::SetCursorArea(a) => cursor_area = Some(a),
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -747,7 +812,7 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
         }
     }
     crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
-    if let Some(a) = step.cursor_area {
+    if let Some(a) = cursor_area {
         window.set_ime_cursor_area(
             LogicalPosition::new(a[0] as f64, a[1] as f64),
             LogicalSize::new(a[2] as f64, a[3] as f64),
@@ -764,6 +829,7 @@ pub(crate) fn sync_ime(window: &Window, rt: &mut RuntimeCore, ime_state: &mut Im
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_system_caret_blink(crate::platform::caret_blink::current());
     #[cfg(target_os = "linux")]
     { rt.double_click_interval = crate::platform::preferences::double_click_interval(); }
     let contrast = crate::platform::preferences::contrast();
@@ -793,3 +859,7 @@ mod tests;
 #[cfg(test)]
 #[path = "host_events_wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "host_events_ime_tests.rs"]
+mod ime_tests;

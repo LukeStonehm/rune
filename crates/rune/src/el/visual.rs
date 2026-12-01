@@ -80,6 +80,8 @@ pub struct VisualCold {
     pub(crate) icon_inked: bool,
     /// A colour icon draws as its silhouette in the icon's colour (`El::icon_one_color`).
     pub(crate) icon_one_color: bool,
+    /// Per-element SVG `stroke-width` multiplier (`El::icon_stroke_scale`); default `1.0`.
+    pub(crate) icon_stroke_scale: f32,
     /// Vertical linear gradient (top, bottom) painted over the fill, under hover/press overlays.
     pub gradient: Option<Box<[Color; 2]>>,
     /// Radial or angled linear gradient painted over the fill, under hover/press overlays.
@@ -104,7 +106,7 @@ pub struct VisualCold {
     pub(crate) pixels_tint: Option<Color>,
     /// Display-only web `<img>` URL and fit (`El::web_image`, `El::web_image_fit`).
     pub(crate) web_image: Option<Rc<crate::web_image::WebImage>>,
-    /// Sampling filter for `pixels` (`El::image_filter`); `Linear` by default.
+    /// Sampling filter for `pixels`, `native_surface`, and `web_image` (`El::image_filter`); `Linear` by default.
     pub(crate) image_filter: crate::ImageFilter,
     /// Opt-in image context menu (`El::image_menu`).
     pub(crate) image_menu: Option<Rc<crate::ImageMenu>>,
@@ -219,6 +221,7 @@ impl Empty for VisualCold {
         icon: None,
         icon_inked: false,
         icon_one_color: false,
+        icon_stroke_scale: 1.0,
         gradient: None,
         radial: None,
         outline: None,

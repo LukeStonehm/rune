@@ -112,8 +112,11 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Native options for this app's window (size limits, resizability, ...). `WindowSpec::from_app`
-    /// starts from them, and `WindowSpec::options` replaces them.
+    /// Options for this app's window (transparency, size limits, resizability, ...).
+    /// `WindowSpec::from_app` starts from them, and `WindowSpec::options` replaces them. On web
+    /// and Android, [`WindowOptions::transparent`] makes the canvas or `RuneView` surface
+    /// transparent so content behind it shows through; desktop-only fields (size limits,
+    /// resizability, placement) are ignored.
     pub fn window_options(mut self, options: crate::WindowOptions) -> Self {
         self.window_options = options; self.placement.override_from_options(&self.window_options);
         self
@@ -128,12 +131,58 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Keep this window's content area at `ratio = (width, height)` while the user resizes it
+    /// (for example `(9.0, 19.5)` for a portrait device preview), composing with the window's
+    /// minimum and maximum content sizes. Retained across native window recreation; update or
+    /// clear at runtime with [`Tx::set_window_aspect_ratio`](crate::Tx::set_window_aspect_ratio)
+    /// or [`WindowHandle::set_aspect_ratio`](crate::WindowHandle::set_aspect_ratio).
+    ///
+    /// Enforced on macOS (`NSWindow.contentAspectRatio`), Windows (`WM_SIZING` content-area
+    /// adjustment), and X11 (`WM_NORMAL_HINTS` `PAspect`). Ignored on Wayland (which exposes no
+    /// toplevel aspect-ratio protocol), iOS, Android, and the web. Non-positive or non-finite
+    /// values clear the constraint.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .aspect_ratio((9.0, 19.5))
+    ///     .run();
+    /// ```
+    pub fn aspect_ratio(mut self, ratio: (f32, f32)) -> Self {
+        self.aspect_ratio = crate::window::spec::sanitize_aspect_ratio(Some(ratio));
+        self
+    }
+
     /// Ask a tiling window manager to float the window when it opens, with no window rule.
     /// On Linux the window maps at a fixed size (its minimum equals its maximum), which
     /// sway, Hyprland, niri and i3 float; once its first frame is shown, the window's own
     /// minimum and maximum apply and the user can resize it. Ignored elsewhere.
     pub fn float_on_open(mut self) -> Self {
         self.float_on_open = true;
+        self
+    }
+
+    /// Override the desktop application id this window reports (Wayland `app_id`, X11 `WM_CLASS`,
+    /// and Wayland `xdg_activation_v1` token requests) so compositor window rules can match this
+    /// window independently of the process-wide [`crate::set_app_id`].
+    ///
+    /// Retained across native window recreation (such as Wayland hide/reopen and
+    /// [`App::release_gpu_when_closed`]). Passing an empty or whitespace-only string clears the
+    /// override so the window falls back to [`crate::set_app_id`]. Ignored on macOS, Windows,
+    /// iOS, Android, and the web.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, WindowSpec, el};
+    ///
+    /// rune::set_app_id("io.example.Main");
+    /// let app = App::new(AppSpec::new("Chooser", (640.0, 480.0), || (), |_, _| el()))
+    ///     .app_id("io.example.Main.FileChooser");
+    /// let _spec = WindowSpec::from_app("chooser", app);
+    /// ```
+    pub fn app_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.app_id = crate::windows::normalize_app_id(Some(&id));
         self
     }
 
@@ -199,9 +248,39 @@ impl<S: 'static> App<S> {
 
     /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
     /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
-    /// navigation off it visits only text fields and lists.
+    /// navigation off it visits only text fields and lists (and Option-Tab every control, with
+    /// [`Cx::option_tab`](crate::Cx::option_tab)).
     pub fn tab_visits_controls(mut self, on: bool) -> Self {
         self.runtime.tab_visits_controls = on;
+        self
+    }
+
+    /// A window-wide keymap: hears every key going down before anything that has focus does (a
+    /// field, a control's `El::on_key`, focus navigation, a modal's Escape), as a web page's
+    /// capture-phase `keydown` on `window` or AppKit's key equivalents. Return true to take
+    /// the key; a key it leaves goes on as it would without it (the "Key routing" order in the
+    /// README). Keys mid-composition stay the input method's; repeats arrive as they do for
+    /// `on_key` (`Tx::key_repeat`). [`Tx::text_focused`] says when a text
+    /// field has focus, so its typing and editing keys stay its own, and [`Tx::focused`] and
+    /// [`Tx::focus_within`] where focus is, for bindings that belong to one region.
+    ///
+    /// ```
+    /// # use rune::{AppSpec, Key, KeyEvent, Tx, el};
+    /// # struct App { palette: bool }
+    /// # let spec = AppSpec::new("App", (640.0, 480.0), || App { palette: false }, |_, _| el());
+    /// # let app = rune::App::new(spec);
+    /// # let _ =
+    /// app.on_key_capture(|s: &mut App, ev: &KeyEvent, _: &mut Tx| {
+    ///     if ev.key == Key::Escape && s.palette {
+    ///         s.palette = false;
+    ///         return true;
+    ///     }
+    ///     false
+    /// })
+    /// # ;
+    /// ```
+    pub fn on_key_capture(mut self, f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) -> Self {
+        self.runtime.on_key_capture = Some(f);
         self
     }
 

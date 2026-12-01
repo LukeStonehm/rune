@@ -505,7 +505,8 @@ impl TextEdit {
     }
 
     fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
-        if self.secure || html_str.trim().is_empty() {
+        // A field with a limit takes the plain text, cut to fit (`replace`).
+        if self.secure || html_str.trim().is_empty() || self.max_len.is_some() {
             return self.paste(plain);
         }
         let mut frag = html::parse_html(html_str).rich();
@@ -531,6 +532,9 @@ impl TextEdit {
                 return self.paste(if plain.is_empty() { frag.text.as_str() } else { plain });
             }
         }
+        // The paste replaces one range at the primary caret: extra carets would be left
+        // pointing at text it never went into.
+        self.clear_extra_carets();
         self.break_history_group();
         let before = self.snapshot();
         let (a, b) = self.range();
@@ -577,16 +581,19 @@ impl TextEdit {
         // Apply `frag.blocks` and `frag.soft_breaks`.
         let frag_lines = frag.blocks.len();
         if frag_lines == 1 {
-            if line_was_empty && orig_block == Block::Paragraph && frag.blocks[0] != Block::Paragraph {
-                if let Some(slot) = self.blocks.get_mut(line_idx) {
-                    *slot = frag.blocks[0];
-                }
+            if line_was_empty
+                && orig_block == Block::Paragraph
+                && frag.blocks[0] != Block::Paragraph
+                && let Some(slot) = self.blocks.get_mut(line_idx)
+            {
+                *slot = frag.blocks[0];
             }
         } else if frag_lines > 1 {
-            if (line_was_empty || ins_at == line_range.start) && orig_block == Block::Paragraph {
-                if let Some(slot) = self.blocks.get_mut(line_idx) {
-                    *slot = frag.blocks[0];
-                }
+            if (line_was_empty || ins_at == line_range.start)
+                && orig_block == Block::Paragraph
+                && let Some(slot) = self.blocks.get_mut(line_idx)
+            {
+                *slot = frag.blocks[0];
             }
             for k in 1..frag_lines {
                 if let Some(slot) = self.blocks.get_mut(line_idx + k) {

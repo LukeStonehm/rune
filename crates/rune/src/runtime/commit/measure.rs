@@ -81,6 +81,7 @@ impl RuntimeCore {
             ),
             system_reduced_motion: self.host.system_reduced_motion,
             pointer_locked: self.pointer_locked(),
+            pointer_mode: self.pointer_mode(),
             // The window's controls are in its points; the view's are over the zoom.
             titlebar_inset: self.host.titlebar_inset / self.host.zoom.k,
             chrome: self.host.titlebar.insets.zoomed(self.host.zoom.k),
@@ -193,7 +194,8 @@ impl Measurement<'_> {
             | (u32::from(self.pointer_locked) << 2)
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
-            | (u32::from(self.window_backdrop_supported) << 25);
+            | (u32::from(self.window_backdrop_supported) << 25)
+            | (u32::from(self.pointer_mode.to_u8()) << 26);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
@@ -221,7 +223,7 @@ impl Measurement<'_> {
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let mut vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.lands()) { break vm; }
+            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom()) { break vm; }
             memo_reuse::restore_moved_nodes(self.nodes, &mut vm.nodes, &vm.reused, &vm.taken);
             vm.nodes.clear();
             *self.spare_nodes = vm.nodes;
@@ -276,6 +278,7 @@ impl Measurement<'_> {
             system_languages: this.system_languages.clone(),
             system_reduced_motion: this.system_reduced_motion,
             pointer_locked: this.pointer_locked,
+            pointer_mode: this.pointer_mode,
             reduced_motion: this.system_reduced_motion,
             time_scale: this.time_scale,
             zoom: 1.0,
@@ -377,7 +380,11 @@ impl Measurement<'_> {
                     foreground: self.defaults.foreground,
                     missed_virtual_memo: false,
                 };
-                let (root_id, _) = flatten_with_buf(root, None, &mut path_buf, 0, crate::tok::motion::DEFAULT, RowLayout::Free, true, &mut taffy, &mut nodes, scale, &mut memo_ctx);
+                let (root_id, _) = flatten::flatten_with_buf(
+                    root,
+                    flatten::Place::root(),
+                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+                );
                 let (pending, reused, taken_paths, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.taken_paths, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
                 self.memo.path_scratch = path_buf;

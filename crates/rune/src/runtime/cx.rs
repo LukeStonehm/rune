@@ -28,6 +28,14 @@ pub(crate) struct ViewDefaults {
     pub(crate) press_cursor: Option<crate::el::Cursor>,
     /// [`Cx::web_focus`].
     pub(crate) web_focus: bool,
+    /// [`Cx::press_on_return`].
+    pub(crate) press_on_return: bool,
+    /// [`Cx::tab_into_view`].
+    pub(crate) tab_into_view: bool,
+    /// [`Cx::focus_into_popovers`].
+    pub(crate) focus_into_popovers: bool,
+    /// [`Cx::option_tab`].
+    pub(crate) option_tab: bool,
     /// [`Cx::force_focus_rings`].
     pub(crate) force_focus_rings: bool,
     /// [`Cx::mark_texts`].
@@ -96,6 +104,7 @@ pub(crate) struct CxCore {
     pub(super) system_languages: Option<Rc<[String]>>,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
+    pub(super) pointer_mode: crate::PointerMode,
     pub(super) reduced_motion: bool,
     pub(super) time_scale: f32,
     /// [`Cx::zoom`], read once the view returns.
@@ -173,6 +182,10 @@ impl CxCore {
     pub(crate) fn press_cursor(&mut self, cursor: crate::el::Cursor) { self.defaults.press_cursor = Some(cursor); }
     pub(crate) fn force_focus_rings(&mut self) { self.defaults.force_focus_rings = true; }
     pub(crate) fn web_focus(&mut self) { self.defaults.web_focus = true; }
+    pub(crate) fn press_on_return(&mut self) { self.defaults.press_on_return = true; }
+    pub(crate) fn tab_into_view(&mut self) { self.defaults.tab_into_view = true; }
+    pub(crate) fn focus_into_popovers(&mut self) { self.defaults.focus_into_popovers = true; }
+    pub(crate) fn option_tab(&mut self) { self.defaults.option_tab = true; }
     pub(crate) fn titlebar_height(&mut self, points: f32) { self.titlebar.height = Some(points.max(1.0)); }
     pub(crate) fn set_titlebar(&mut self, titlebar: crate::Titlebar) { self.titlebar.titlebar = Some(titlebar); }
     pub(crate) fn accent(&self) -> Color { self.system_accent.accent(self.env.system_dark) }
@@ -203,6 +216,7 @@ impl CxCore {
     pub(crate) fn system_reduced_motion(&self) -> bool { self.system_reduced_motion }
     pub(crate) fn system_text_scale(&self) -> f32 { self.system_text_scale }
     pub(crate) fn pointer_locked(&self) -> bool { self.pointer_locked }
+    pub(crate) fn pointer_mode(&self) -> crate::PointerMode { self.pointer_mode }
     pub(crate) fn system_languages(&self) -> &[String] {
         match &self.system_languages {
             Some(langs) => langs,
@@ -602,6 +616,56 @@ impl<S> Cx<S> {
     /// rather than landing on its close button. Set it on every run of the view.
     #[inline(always)]
     pub fn web_focus(&mut self) { self.core.web_focus(); }
+    /// Unmodified Return activates any focused focusable control with `on_press` (matching
+    /// [`El::press_on_return`](crate::El::press_on_return) window-wide, including internal
+    /// `rune-kit` buttons such as `Dialog` and `Popover` close buttons), without enabling
+    /// [`Self::web_focus`]'s click-to-focus or Tab-stop changes.
+    ///
+    /// Rune follows AppKit by default: Return goes to the window's
+    /// [`El::default_button`](crate::El::default_button) while Space presses the focused control.
+    /// With this set, a focused focusable control with `on_press` activates on unmodified Return
+    /// ahead of any `default_button` and ignores key repeats, while text fields and
+    /// [`El::on_key`](crate::El::on_key) / [`El::on_key_preview`](crate::El::on_key_preview)
+    /// handlers that consume Return still take precedence. Set it on every run of the view.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, el};
+    ///
+    /// #[derive(Default)]
+    /// struct App { count: usize }
+    /// fn view(_: &App, cx: &mut Cx<App>) -> El {
+    ///     cx.press_on_return();
+    ///     el().key("go").role("button").size(80.0, 30.0)
+    ///         .focusable(true)
+    ///         .on_press(|s: &mut App| s.count += 1)
+    /// }
+    /// let mut rt = Runtime::new(App::default(), view, (120.0, 40.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// rt.update(|_, tx| tx.focus("go", true));
+    /// rt.frame(0.0);
+    /// rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.count, 1);
+    /// ```
+    #[inline(always)]
+    pub fn press_on_return(&mut self) { self.core.press_on_return(); }
+    /// Tab into a scrolled view from outside it starts at its first stop in view (Shift+Tab: its
+    /// last), not its first stop above the visible rows, which Tab would scroll back up to. Off,
+    /// Tab follows the order alone. Set it on every run of the view.
+    #[inline(always)]
+    pub fn tab_into_view(&mut self) { self.core.tab_into_view(); }
+    /// A non-modal dialog with [`El::focus_return`](crate::El::focus_return) (a popover) that
+    /// mounts while the keyboard has focus on its trigger takes focus: its
+    /// [`El::autofocus`](crate::El::autofocus) control, else its first focusable one. Off, focus
+    /// stays on the trigger. Set it on every run of the view.
+    #[inline(always)]
+    pub fn focus_into_popovers(&mut self) { self.core.focus_into_popovers(); }
+    /// On macOS, Option-Tab and Shift-Option-Tab move focus as Tab and Shift-Tab do, through every
+    /// focusable control whatever the system's Keyboard navigation setting, as Safari's Option-Tab
+    /// does. Off, a key with Option held doesn't move focus. Elsewhere Alt+Tab is the system's
+    /// window switcher either way. Set it on every run of the view.
+    #[inline(always)]
+    pub fn option_tab(&mut self) { self.core.option_tab(); }
     /// The height of the titlebar the app draws (`App::titlebar`), in window points, in place of
     /// `Titlebar::new`'s while the view keeps setting it: a band that scales with the app's UI
     /// zoom, as Electron's `setTitleBarOverlay({ height })` does. The Windows caption buttons
@@ -721,6 +785,27 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn pointer_locked(&self) -> bool { self.core.pointer_locked() }
+    /// The programmatic pointer mode currently applied by this window
+    /// ([`PointerMode`](crate::PointerMode), requested via
+    /// [`Tx::set_pointer_mode`](crate::Tx::set_pointer_mode)).
+    ///
+    /// Reports what the platform actually granted (for example `PointerGrab::Confined` when
+    /// `PointerGrab::Locked` fell back on X11), and `PointerMode::FREE` while the window is
+    /// unfocused, unsupported (web, iOS, Android, native overlays), or in a headless `Runtime`.
+    /// The view and memos reading this rebuild whenever the applied mode changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, PointerMode, Runtime, el};
+    /// # fn view(seen: &std::cell::Cell<PointerMode>, cx: &mut Cx<std::cell::Cell<PointerMode>>) -> El {
+    /// #     seen.set(cx.pointer_mode());
+    /// #     el()
+    /// # }
+    /// let mut rt = Runtime::new(std::cell::Cell::new(PointerMode::FREE), view, (100.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert_eq!(rt.state.get(), PointerMode::FREE);
+    /// ```
+    #[inline(always)]
+    pub fn pointer_mode(&self) -> crate::PointerMode { self.core.pointer_mode() }
     /// The user's preferred languages as BCP 47 tags (RFC 5646), most preferred first (for
     /// example `["ar-EG", "en-US"]`). Queries the platform lazily on first read
     /// (`HKCU\Control Panel\International\User Profile\Languages` with

@@ -182,7 +182,7 @@ Above the canvas Rune keeps a DOM mirror of the scene: landmarks and semantic co
 `rowgroup`, `row`, `cell`, `gridcell`, `columnheader`, `rowheader`, `form`, `search`,
 `status`, `alert`, `log`), headings with their level, paragraphs, links, images, and controls
 (buttons, `checkbox`, `switch`, `radio`, `tab`, `option`, `menuitem`, `menuitemcheckbox`,
-`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`), each at
+`menuitemradio`, `treeitem`, `combobox`, `progressbar`, `slider`, `spinbutton`, `scrollbar`), each at
 its element's place. States and values project to WAI-ARIA attributes (`aria-disabled` without
 HTML `disabled` so disabled controls stay discoverable, `aria-busy`, `aria-expanded`,
 `aria-selected`, `aria-checked`, `aria-pressed`, `aria-level`, `aria-posinset`/`aria-setsize`,
@@ -225,7 +225,8 @@ fill to stand in for it.
 ## Images
 
 `ImageCache::url` fetches an image and lets the browser decode it with its own codecs
-(`createImageBitmap`, off the main thread), so WebP, AVIF and anything else the browser reads
+(off the main thread, using WebCodecs `ImageDecoder` for animated GIF, WebP and APNG where
+available and `createImageBitmap` otherwise), so WebP, AVIF and anything else Chrome reads
 work, turned upright by EXIF orientation. The pixels land through the same mip path as
 `ImageCache::rgba` and the cache's waker draws the frame. `ImageCache::file` does the same on
 web with its path as a URL relative to the page, so one call loads a bundled asset in both
@@ -236,16 +237,25 @@ let logo = cache.file("assets/logo.webp", 48.0, env.scale); // disk on native, f
 let avatar = cache.url(&user.avatar_url, 32.0, env.scale);  // size and scale matter for SVG only
 ```
 
+Animated GIF, animated WebP and browser-decoded APNG (`ImageCache::load`, `load_with_limits`,
+`load_mime`, `url` and `file`) decode every frame via WebCodecs `ImageDecoder` in browsers that
+implement it (Chrome, Edge and Firefox), sharing the native animation player's timing, loop
+counts and 256 MiB / `ImageLimits` eager frame budget; animations over that budget fall back to
+their first frame still. Where `ImageDecoder` is unavailable (such as Safari), GIF, animated
+WebP and `url`/`file` APNG fall back to their first frame via `createImageBitmap` (with the
+default `png` feature enabled, `ImageCache::load` still decodes APNG in Rust everywhere).
+Animated AVIF (`avis`) and animated JPEG XL show their first frame on the web.
+
 SVG (by `Content-Type` or a `.svg`/`.svgz` path) rasterizes with Rune's renderer at the size
 asked for while preserving the document's CSS-pixel dimensions on `Image::intrinsic_size`.
 PNG, APNG, and PNG-backed ICNS bytes decoded in Rust convert embedded RGB ICC profiles to sRGB
 before downsampling and mip generation, matching the browser's colour management for formats
-decoded via `createImageBitmap`.
+decoded via `ImageDecoder` and `createImageBitmap`.
 `ImageCache::load_scaled(bytes, size_pt, scale)` downsamples decoded rasters to fit `size_pt × scale`
-pixels (without upscaling, first frame only) before building mips in main-thread slices, and
-rasterizes SVGs directly at that size. Images over 8192 pixels a side are refused before their
-pixels are read, and a failed request or a cross-origin image without CORS headers resolves to
-`Image::error`.
+pixels (without upscaling, first frame only unless `ImageLimits::with_stream_animations_over` is
+set) before building mips in main-thread slices, and rasterizes SVGs directly at that size.
+Images over 8192 pixels a side are refused before their pixels are read, and a failed request or
+a cross-origin image without CORS headers resolves to `Image::error`.
 
 For cross-origin raster URLs served without `Access-Control-Allow-Origin`, use opt-in
 `El::web_image(url)` or `El::web_image_fit(url, fit)`. On web, Rune synchronizes visible
@@ -259,7 +269,7 @@ layering).
 
 System `Cursor` variants map to their CSS `cursor` keywords (including `ew-resize`,
 `ns-resize`, `nwse-resize`, `nesw-resize`, `n-resize`, `e-resize`, `s-resize`,
-`w-resize`, `alias`, and `copy`). `Cursor::Image` sets the canvas's CSS
+`w-resize`, `alias`, `copy`, `wait`, and `all-scroll`). `Cursor::Image` sets the canvas's CSS
 `cursor` to the PNG at 2x (`image-set(url(blob:…) 2x)`), so the browser decodes it and draws
 it at its size in points on any display.
 

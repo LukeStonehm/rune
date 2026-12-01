@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use super::*;
 
+#[allow(clippy::large_enum_variant, reason = "built, matched and dropped in one call; boxing would only add an allocation")]
 pub(in crate::runtime) enum RemountOutcome {
     Measured(Measured),
     Retry,
@@ -33,6 +34,7 @@ struct ListPlan {
     selection_off: bool,
     quiet: Vec<bool>,
     built_rows: Vec<(usize, El)>,
+    #[allow(clippy::type_complexity)]
     keep_flat: Option<(u64, memo_reuse::InheritedFlatten, Option<Rc<(Anim, Anim)>>)>,
 }
 
@@ -276,7 +278,11 @@ impl EmitCtx<'_> {
             foreground: self.foreground,
             missed_virtual_memo: false,
         };
-        let res = flatten_with_buf(el, Some(parent_idx), &mut self.path_buf, pos, motion, in_row, parent_row, &mut self.taffy, &mut self.nodes, self.scale, &mut memo_ctx);
+        let res = flatten::flatten_with_buf(
+            el,
+            flatten::Place::child(parent_idx, pos, motion, in_row, parent_row),
+            &mut flatten::FlattenTarget { path_buf: &mut self.path_buf, taffy: &mut self.taffy, nodes: &mut self.nodes, scale: self.scale, memo_ctx: &mut memo_ctx },
+        );
         self.pending = memo_ctx.pending;
         self.reused = memo_ctx.reused;
         res

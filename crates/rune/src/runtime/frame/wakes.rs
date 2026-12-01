@@ -72,6 +72,7 @@ impl RuntimeCore {
     pub(crate) fn window_focus(&mut self, app: &mut dyn AppDriver, focused: bool) -> bool {
         // Every focus gain, even one a hide without blur left unreported.
         if focused { self.kbd.keys_lost = false; self.kbd.focus_lost_sent = false; }
+        self.sync_pointer_focus(focused);
         let changed = self.host.window_focused != Some(focused);
         if changed {
             // Refocused, the pointer where it was hovers again; blurred, it waits for a move.
@@ -83,8 +84,13 @@ impl RuntimeCore {
             {
                 self.commit.dirty = true;
             }
+            if focused {
+                self.edit.caret_blink.activity();
+            } else {
+                self.edit.caret_blink.deactivate();
+            }
             // A focused field's caret goes while the window is inactive and comes back with it.
-            if self.focused_input().is_some() {
+            if self.focused_input().is_some() || self.caret_browsing_focused_host().is_some() {
                 self.commit.dirty = true;
             }
             // Back to the front: a field's keyboard-entry ring stays off until the keys move focus.
@@ -165,9 +171,12 @@ impl RuntimeCore {
     /// deadline already past wakes the next frame), for the runtime's own timers.
     #[cfg_attr(feature = "frame-profile", track_caller)]
     pub(in crate::runtime) fn wake_at(&mut self, due: f64) {
+        // A deadline no clock can reach (infinite or NaN) never wakes.
+        let Some(delay) = Tx::wake_delay(due, self.clock) else { return };
         #[cfg(feature = "frame-profile")]
-        crate::frame::live_log::waker(std::panic::Location::caller(), std::time::Duration::from_secs_f64((due - self.clock).max(0.0)));
-        self.schedule_wakes_from(due, [std::time::Duration::ZERO]);
+        crate::frame::live_log::waker(std::panic::Location::caller(), delay);
+        let clock = self.clock;
+        self.schedule_wakes_from(clock, [delay]);
     }
 
     #[inline]
@@ -194,9 +203,13 @@ impl RuntimeCore {
         self.poll_wake_deadline().into_iter().chain(self.motion.loop_wake().map(|w| w.0)).min_by(f64::total_cmp)
     }
 
-    /// The next due timer of `poll`'s (or an armed touch hold), on `wake_deadline`'s clock.
+    /// The next due timer of `poll`'s (or an armed touch hold or waiting tooltip), on
+    /// `wake_deadline`'s clock.
     pub(crate) fn poll_wake_deadline(&self) -> Option<f64> {
-        self.frame.next_wake_deadline().into_iter().chain(self.pointer.touch_hold_deadline()).min_by(f64::total_cmp)
+        self.frame.next_wake_deadline().into_iter()
+            .chain(self.pointer.touch_hold_deadline())
+            .chain(self.pointer.help_wake_deadline(self.clock))
+            .min_by(f64::total_cmp)
     }
 
     /// The next frame motion asks for at its own cadence (a loop's next step, a video's next
@@ -206,3 +219,7 @@ impl RuntimeCore {
         self.motion.loop_wake().map(|w| w.0)
     }
 }
+
+#[cfg(test)]
+#[path = "wakes_tests.rs"]
+mod tests;

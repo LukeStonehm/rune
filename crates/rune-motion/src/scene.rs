@@ -253,7 +253,7 @@ struct Path {
 }
 
 #[derive(Clone)]
-struct Node {
+pub(super) struct Node {
     id: NodeId,
     parent: u32,
     first_child: u32,
@@ -277,6 +277,9 @@ struct Node {
     path: Option<Path>,
     /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
     ride_trailing: bool,
+    /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
+    /// `0.5` centre, `1.0` bottom) while its height moves.
+    ride_vertical: f32,
     tracks: [Option<TrackId>; B],
     /// Presents again next frame, with its subtree: what places it, sizes it or draws its
     /// children changed.
@@ -300,15 +303,6 @@ fn self_only(p: PropId) -> bool {
 }
 
 impl Node {
-    /// Marks the node to present again for a change to `p`.
-    fn changed(&mut self, p: PropId) {
-        if self_only(p) {
-            self.paint_dirty = true;
-        } else {
-            self.dirty = true;
-        }
-    }
-
     /// Moves this node's presence one event on, updating `exiting`, and asks for what the scene
     /// should do about it.
     fn phase_step(&mut self, exiting: &mut Vec<NodeId>, event: PhaseEvent) -> phase::Acts {
@@ -349,7 +343,12 @@ pub struct Scene {
     root_head: u32,
     root_tail: u32,
     order: Vec<u32>,
+    order_pos: Vec<u32>,
     order_dirty: bool,
+    dirty_slots: Vec<u32>,
+    dirty_all: bool,
+    #[cfg(test)]
+    pub(super) force_full_present: bool,
     out: Vec<Presented>,
     /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
     late: Vec<Presented>,
@@ -387,7 +386,12 @@ impl Scene {
             root_head: NONE,
             root_tail: NONE,
             order: Vec::new(),
+            order_pos: Vec::new(),
             order_dirty: false,
+            dirty_slots: Vec::new(),
+            dirty_all: false,
+            #[cfg(test)]
+            force_full_present: false,
             out: Vec::new(),
             late: Vec::new(),
             exiting: Vec::new(),
@@ -441,36 +445,81 @@ impl Scene {
     pub fn now(&self) -> f64 {
         self.store.now()
     }
+    #[inline]
+    pub(super) fn mark_dirty(&mut self, i: usize) {
+        let n = &mut self.nodes[i];
+        if !n.alive {
+            return;
+        }
+        if !self.dirty_all && !n.dirty && !n.paint_dirty {
+            self.dirty_slots.push(i as u32);
+        }
+        n.dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn mark_changed(&mut self, i: usize, p: PropId) {
+        Self::push_changed(&mut self.nodes, &mut self.dirty_slots, self.dirty_all, i, p);
+    }
+
+    #[inline]
+    pub(super) fn push_changed(nodes: &mut [Node], dirty_slots: &mut Vec<u32>, dirty_all: bool, i: usize, p: PropId) {
+        let n = &mut nodes[i];
+        if !n.alive {
+            return;
+        }
+        if !dirty_all && !n.dirty && !n.paint_dirty {
+            dirty_slots.push(i as u32);
+        }
+        if self_only(p) {
+            n.paint_dirty = true;
+        } else {
+            n.dirty = true;
+        }
+    }
+
+    fn mark_all_dirty(&mut self) {
+        let mut any = false;
+        for node in self.nodes.iter_mut().filter(|n| n.alive) {
+            node.dirty = true;
+            any = true;
+        }
+        self.dirty_slots.clear();
+        self.dirty_all = any;
+    }
+
     pub fn set_pixel_scale(&mut self, s: f32) {
         let previous = self.store.pixel_scale();
         self.store.set_pixel_scale(s);
         if self.store.pixel_scale() != previous {
-            for node in self.nodes.iter_mut().filter(|n| n.alive) { node.dirty = true; }
+            self.mark_all_dirty();
         }
     }
     pub fn set_reduced_motion(&mut self, on: bool) {
         self.store.set_reduced_motion(on);
-        for n in self.nodes.iter_mut().filter(|n| n.alive) {
-            n.dirty = true;
-        }
+        self.mark_all_dirty();
     }
 
     /// Records every frame as motion-lint JSONL.
     pub fn set_trace(&mut self, trace: Option<MotionTrace>) {
         self.trace = trace;
-        for node in self.nodes.iter_mut().filter(|n| n.alive) { node.dirty = true; }
+        self.mark_all_dirty();
     }
     pub fn tracing(&self) -> bool { self.trace.is_some() }
     pub fn trace_mut(&mut self) -> Option<&mut MotionTrace> { self.trace.as_mut() }
     /// Updates metadata even if the node's geometry has not changed.
     pub fn trace_name(&mut self, id: NodeId, name: Option<&'static str>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.name(id, name)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
+        if self.trace.as_mut().is_some_and(|trace| trace.name(id, name))
+            && let Some(i) = self.slot(id)
+        {
+            self.mark_dirty(i);
         }
     }
     pub fn trace_namespace(&mut self, id: NodeId, namespace: Option<(&'static str, &'static str)>) {
-        if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace)) {
-            if let Some(i) = self.slot(id) { self.nodes[i].dirty = true; }
+        if self.trace.as_mut().is_some_and(|trace| trace.namespace(id, namespace))
+            && let Some(i) = self.slot(id)
+        {
+            self.mark_dirty(i);
         }
     }
     pub fn take_trace(&mut self) -> Option<MotionTrace> {
@@ -491,6 +540,13 @@ impl Scene {
     /// The last presented snapshot (hit-test against what the user sees). Not tracked.
     pub fn presented(&self, id: NodeId) -> Option<Presented> {
         self.slot(id).and_then(|i| self.nodes[i].last)
+    }
+    /// The last presented rect in root-space points before 1/64 device-px snapping
+    /// (for subtrees opting out of pixel snapping). Returns `None` before the first present.
+    pub fn exact_rect(&self, id: NodeId) -> Option<Rect> {
+        let i = self.slot(id)?;
+        let n = &self.nodes[i];
+        n.last.map(|_| Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h))
     }
     /// The rect the node comes to rest at once every track (its own and its ancestors') reaches
     /// its target, snapped like [`Presented::rect`], while that differs from where it is: the
@@ -567,6 +623,7 @@ impl Scene {
         n.alive = false;
         n.dirty = false;
         n.paint_dirty = false;
+        n.cascades = false;
         n.first_child = NONE;
         n.last_child = NONE;
         n.next_sibling = NONE;
@@ -592,6 +649,15 @@ impl Scene {
                 c = self.nodes[c as usize].next_sibling;
             }
             k += 1;
+        }
+        self.order_pos.clear();
+        self.order_pos.resize(self.nodes.len(), NONE);
+        for (pos, &slot) in self.order.iter().enumerate() {
+            self.order_pos[slot as usize] = pos as u32;
+        }
+        let need = self.nodes.len().max(8);
+        if self.dirty_slots.capacity() < need {
+            self.dirty_slots.reserve(need - self.dirty_slots.capacity());
         }
         self.order_dirty = false;
     }

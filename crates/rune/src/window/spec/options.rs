@@ -8,6 +8,14 @@ pub(crate) const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
+    /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
+    /// over what sits behind it (desktop windows on native, translucent Android windows/overlays,
+    /// or page backgrounds such as CSS/WebGL canvases on web). Defaults to `false` (opaque). When
+    /// `true` and the root element has no opaque fill, Rune clears to transparent black
+    /// (`[0, 0, 0, 0]`); on Android, configures `RuneView`'s `SurfaceHolder` for
+    /// `PixelFormat.TRANSLUCENT` and selects a translucent swapchain composite alpha mode; on web,
+    /// configures WebGPU with premultiplied alpha, uses WebGL2's premultiplied alpha canvas, and
+    /// enables alpha on the CPU 2D canvas.
     pub transparent: bool,
     /// A bare window without OS decorations: for HUDs, launchers, overlays and tray pop-ups.
     /// On Windows, borderless windows stay bare with no outer resize borders or edge hit-test
@@ -20,6 +28,10 @@ pub struct WindowOptions {
     /// Clicks, and so hover, pass to whatever is below.
     pub click_through: bool,
     pub always_on_top: bool,
+    /// Whether the window maps visibly at launch (default `true`). Setting `false` creates the
+    /// window hidden on macOS, Windows, and X11; on Wayland, where there is no hidden toplevel,
+    /// it defers native window creation until the first `open()` or `show()` (matching
+    /// [`App::windowless`](crate::App::windowless) and Wayland's destroy-on-hide lifecycle).
     pub visible: bool,
     /// Physical desktop coordinates, not points. Use a display's position unchanged. On macOS,
     /// resolved against connected displays' backing scales; for unambiguous mixed-scale placement
@@ -53,8 +65,10 @@ impl Default for WindowOptions {
 
 impl WindowOptions {
     /// A hidden, retained launcher. On macOS, prepares its first frame at alpha zero;
-    /// show/open takes keys without activating the app. Use `on_ready` to register a shortcut.
-    /// Other platforms use an ordinary initially hidden window.
+    /// show/open takes keys without activating the app and moves the panel onto the active
+    /// Space (including full-screen Spaces) rather than joining all Spaces. Override the
+    /// Spaces policy with `.macos(|m| m.collection_behavior(...))`, and use `on_ready` to
+    /// register a shortcut. Other platforms use an ordinary initially hidden window.
     pub fn launcher_panel() -> ConfiguredWindowOptions {
         let mut native = MacWindowOptions::default().nonactivating_panel(true);
         native.launcher = true;
@@ -214,6 +228,10 @@ impl MacWindowOptions {
     /// AppKit NSWindow.Level value (normal 0, floating 3, status 25).
     pub fn level(mut self, level: isize) -> Self { self.level = Some(level); self }
     /// AppKit NSWindow.CollectionBehavior bit mask. Replaces the existing mask.
+    ///
+    /// AppKit raises an `NSInvalidArgumentException` when the mutually exclusive
+    /// `CanJoinAllSpaces` (`1 << 0`) and `MoveToActiveSpace` (`1 << 1`) bits are both set;
+    /// if both are present, Rune clears `CanJoinAllSpaces` so `MoveToActiveSpace` wins.
     pub fn collection_behavior(mut self, bits: usize) -> Self { self.collection_behavior = Some(bits); self }
     /// Requests NSWindowSharingNone; capture clients should also filter window_number().
     /// false restores NSWindowSharingReadOnly. This is not a capture guarantee. A nonactivating
@@ -370,6 +388,31 @@ impl MacWindowOptions {
         next
     }
 
+    /// Effective AppKit `NSWindow.CollectionBehavior` bit mask for a non-activating panel.
+    ///
+    /// Explicit [`Self::collection_behavior`] overrides take precedence; otherwise launcher
+    /// panels (`WindowOptions::launcher_panel()`) default to `MoveToActiveSpace` (without
+    /// `CanJoinAllSpaces`) so exiting a full-screen Space cannot strand them on a stale
+    /// desktop Space, while non-launcher panels keep `CanJoinAllSpaces`.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const fn panel_collection_behavior(&self) -> usize {
+        match self.collection_behavior {
+            Some(bits) => sanitize_collection_behavior(bits),
+            None if self.launcher => LAUNCHER_PANEL_COLLECTION_BEHAVIOR,
+            None => OVERLAY_PANEL_COLLECTION_BEHAVIOR,
+        }
+    }
+
+    /// Sanitized explicit AppKit `NSWindow.CollectionBehavior` override for an ordinary
+    /// window, if the caller specified one.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) const fn window_collection_behavior(&self) -> Option<usize> {
+        match self.collection_behavior {
+            Some(bits) => Some(sanitize_collection_behavior(bits)),
+            None => None,
+        }
+    }
+
     /// Applies macOS creation-time winit attributes (`accepts_first_mouse` for all windows, and
     /// full-size-content titlebar visibility) without changing defaults when unset.
     #[cfg(target_os = "macos")]
@@ -393,12 +436,150 @@ impl MacWindowOptions {
     }
 }
 
+/// AppKit `NSWindowCollectionBehaviorCanJoinAllSpaces` (`1 << 0`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+/// AppKit `NSWindowCollectionBehaviorMoveToActiveSpace` (`1 << 1`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+/// AppKit `NSWindowCollectionBehaviorStationary` (`1 << 4`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_STATIONARY: usize = 1 << 4;
+/// AppKit `NSWindowCollectionBehaviorIgnoresCycle` (`1 << 6`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_IGNORES_CYCLE: usize = 1 << 6;
+/// AppKit `NSWindowCollectionBehaviorFullScreenAuxiliary` (`1 << 8`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+/// AppKit `NSWindowCollectionBehaviorCanJoinAllApplications` (`1 << 18`; macOS 13+, ignored earlier).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS: usize = 1 << 18;
+
+/// Default `NSWindow.CollectionBehavior` for overlays and non-launcher floating panels: stays
+/// visible across every Space, including other apps' full-screen Spaces.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const OVERLAY_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_CAN_JOIN_ALL_SPACES
+    | MAC_COLLECTION_STATIONARY
+    | MAC_COLLECTION_IGNORES_CYCLE
+    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+
+/// Default `NSWindow.CollectionBehavior` for launcher panels (`WindowOptions::launcher_panel()`):
+/// moves onto whichever Space is active (including other apps' full-screen Spaces) when summoned,
+/// strictly excluding `CanJoinAllSpaces` (which is mutually exclusive with `MoveToActiveSpace` and
+/// can lose pre-existing Space memberships in WindowServer after exiting a full-screen Space).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const LAUNCHER_PANEL_COLLECTION_BEHAVIOR: usize = MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE
+    | MAC_COLLECTION_STATIONARY
+    | MAC_COLLECTION_IGNORES_CYCLE
+    | MAC_COLLECTION_FULL_SCREEN_AUXILIARY
+    | MAC_COLLECTION_CAN_JOIN_ALL_APPLICATIONS;
+
+#[cfg(any(target_os = "macos", test))]
+const _: () = {
+    assert!(OVERLAY_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0);
+    assert!(OVERLAY_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE == 0);
+    assert!(LAUNCHER_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0);
+    assert!(LAUNCHER_PANEL_COLLECTION_BEHAVIOR & MAC_COLLECTION_CAN_JOIN_ALL_SPACES == 0);
+};
+
+/// Clears mutually exclusive AppKit `NSWindow.CollectionBehavior` space flags before passing a
+/// mask to `setCollectionBehavior:`. Combining `CanJoinAllSpaces` and `MoveToActiveSpace` raises
+/// an Objective-C `NSInvalidArgumentException` (fatal foreign exception in Rust); when both are
+/// set, `MoveToActiveSpace` wins and all other bits pass through unchanged.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn sanitize_collection_behavior(bits: usize) -> usize {
+    if (bits & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0)
+        && (bits & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0)
+    {
+        bits & !MAC_COLLECTION_CAN_JOIN_ALL_SPACES
+    } else {
+        bits
+    }
+}
+
+/// Pre-`OrderIn` action needed so a macOS panel lands on the active Space.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RejoinAction {
+    /// No preparation needed before `OrderIn`.
+    None,
+    /// Order out a `MoveToActiveSpace` panel still shown on another Space so `OrderIn` moves it
+    /// onto the active Space.
+    OrderOut,
+    /// Toggle `collectionBehavior` through `Default` so WindowServer reapplies `CanJoinAllSpaces`,
+    /// ordering out first when the panel is currently shown on another Space.
+    ResetAllSpaces { order_out: bool },
+}
+
+/// Decides what Space-rejoin work `presentation::rejoin_spaces` should run before `OrderIn`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn rejoin_spaces_action(
+    behavior: usize,
+    visible: bool,
+    on_active_space: bool,
+) -> RejoinAction {
+    let behavior = sanitize_collection_behavior(behavior);
+    if behavior & MAC_COLLECTION_CAN_JOIN_ALL_SPACES != 0 {
+        if visible && on_active_space {
+            RejoinAction::None
+        } else {
+            RejoinAction::ResetAllSpaces { order_out: visible }
+        }
+    } else if behavior & MAC_COLLECTION_MOVE_TO_ACTIVE_SPACE != 0 && visible && !on_active_space {
+        RejoinAction::OrderOut
+    } else {
+        RejoinAction::None
+    }
+}
+
+/// Normalizes a requested window content aspect ratio `(width, height)`, clearing any
+/// constraint whose width or height is non-positive or non-finite.
+pub(crate) fn sanitize_aspect_ratio(ratio: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    ratio.filter(|&(w, h)| {
+        w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (f64::from(w) / f64::from(h)).is_finite()
+    })
+}
+
 /// Normalizes a represented-file path so empty paths clear the represented file, matching AppKit's
 /// `NSWindow.representedFilename = ""` semantics.
 pub(crate) fn normalize_represented_file(
     path: Option<std::path::PathBuf>,
 ) -> Option<std::path::PathBuf> {
     path.filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Normalizes a per-window desktop application id: trims surrounding whitespace and turns empty
+/// strings into `None` so callers can clear an override and fall back to [`crate::set_app_id`].
+pub(crate) fn normalize_app_id(id: Option<&str>) -> Option<String> {
+    id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Resolves the desktop application id for a window: an explicit non-blank per-window override
+/// (`App::app_id` / `WindowSpec::app_id`) takes precedence over the process-wide `rune::set_app_id`.
+#[cfg(any(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")), test))]
+pub(crate) fn effective_app_id<'a>(
+    window: Option<&'a str>,
+    process: Option<&'a str>,
+) -> Option<&'a str> {
+    window
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or(process)
+}
+
+/// Applies the resolved Wayland `app_id` and X11 `WM_CLASS` to winit window creation attributes.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn apply_unix_app_id(
+    mut attrs: winit::window::WindowAttributes,
+    window: Option<&str>,
+    process: Option<&str>,
+) -> winit::window::WindowAttributes {
+    if let Some(id) = effective_app_id(window, process) {
+        attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(attrs, id, id);
+        attrs = winit::platform::x11::WindowAttributesExtX11::with_name(attrs, id, id);
+    }
+    attrs
 }
 
 /// Derives a window title from a represented file path without touching the filesystem.
@@ -447,6 +628,7 @@ pub struct WindowsWindowOptions {
     pub(crate) no_activate: bool,
     pub(crate) tool_window: bool,
     pub(crate) undecorated_shadow: Option<bool>,
+    pub(crate) composition_topmost: bool,
 }
 
 impl WindowsWindowOptions {
@@ -517,6 +699,29 @@ impl WindowsWindowOptions {
         self
     }
 
+    /// Places a transparent DX12 DirectComposition window's swap chain in the HWND's
+    /// `topmost = true` target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`),
+    /// leaving the `topmost = false` slot exclusively free for an external
+    /// `Windows.UI.Composition` `DesktopWindowTarget` to render underneath Rune's premultiplied
+    /// UI surface.
+    ///
+    /// When enabled, Rune's built-in `windows-system-material` compositor is explicitly disabled
+    /// on this window so the two targets never collide on the `topmost = false` slot. Defaults to
+    /// `false`. Ignored for opaque windows, non-DirectComposition swap chains, and non-Windows
+    /// platforms.
+    ///
+    /// ```no_run
+    /// use rune::{WindowOptions, WindowsWindowOptions};
+    ///
+    /// let opts = WindowOptions { transparent: true, ..Default::default() }
+    ///     .windows(WindowsWindowOptions::default().composition_topmost(true));
+    /// let _ = opts;
+    /// ```
+    pub fn composition_topmost(mut self, enabled: bool) -> Self {
+        self.composition_topmost = enabled;
+        self
+    }
+
     /// Effective capture exclusion, with portable `exclude_from_capture` taking precedence over
     /// `self.exclude_from_capture` when set.
     #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -574,3 +779,7 @@ impl ConfiguredWindowOptions {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "options_tests.rs"]
+mod tests;

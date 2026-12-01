@@ -114,6 +114,7 @@ impl Running {
         crate::haptics::flush_live(rt, false);
         let _ = rt.host.window_color_scheme.take();
         let _ = rt.host.window_backdrop_request.take();
+        let _ = rt.host.window_size_limits.take();
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
         if !self.embedded
@@ -538,6 +539,7 @@ impl FrameHost for WebFrameHost<'_> {
             cpu.remove();
             self.r.cpu_blocked_on_gpu = false;
             self.r.last_presented = None;
+            self.r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
             self.drawn = true;
             self.handover_completed = true;
             crate::marks::mark("web.handover.done");
@@ -609,7 +611,7 @@ impl FrameHost for WebFrameHost<'_> {
                 comp_animating,
             )
         };
-        if wants_frame || self.retry_handover {
+        if wants_frame || self.retry_handover || self.handover_completed {
             self.window.request_redraw();
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;

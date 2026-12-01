@@ -38,6 +38,8 @@ pub(crate) struct PaintState {
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     pub(super) node_animated_icon: bool,
+    /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
+    pub(in crate::runtime) caret_blink_seen: bool,
     /// Last `step_motion` wrote a changed rect to a bound `El::drawn_rect_into` live value.
     pub(in crate::runtime) drawn_rect_wrote: bool,
     /// Earliest runtime timestamp when a flat-hold animated icon resumes moving (`wake_for_motion`).
@@ -83,6 +85,13 @@ pub(crate) struct PaintState {
     pub(super) dissolve_scratch: Vec<bool>,
     pub(in crate::runtime) glyph_scratch: Vec<GlyphQuad>,
     pub(super) deco_scratch: Vec<PaintedDeco>,
+    pub(super) pill_icons_scratch: Vec<(&'static crate::text::Icon, u32, [f32; 2], Option<Color>)>,
+    pub(super) pill_images_scratch: Vec<(crate::pixels::Pixels, f32, [f32; 2])>,
+    pub(super) bare_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
+    pub(super) bare_all_scratch: Vec<(usize, [f32; 2], [f32; 2])>,
+    pub(super) pages_scratch: Vec<(u16, u32)>,
+    pub(super) quad_inst_scratch: Vec<Instance>,
+    pub(super) extra_carets_scratch: Vec<[f32; 4]>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
     pub(in crate::runtime) cache_live_scratch: Vec<bool>,
     pub(super) cache_check_scratch: Vec<bool>,
@@ -147,6 +156,7 @@ impl PaintState {
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
+            caret_blink_seen: false,
             drawn_rect_wrote: false,
             icon_anim_wake: None,
             icon_anim_mounts: HashMap::default(),
@@ -170,6 +180,13 @@ impl PaintState {
             dissolve_scratch: Vec::new(),
             glyph_scratch: Vec::new(),
             deco_scratch: Vec::new(),
+            pill_icons_scratch: Vec::new(),
+            pill_images_scratch: Vec::new(),
+            bare_scratch: Vec::new(),
+            bare_all_scratch: Vec::new(),
+            pages_scratch: Vec::new(),
+            quad_inst_scratch: Vec::new(),
+            extra_carets_scratch: Vec::new(),
             layer_scratch: Vec::new(),
             cache_live_scratch: Vec::new(),
             cache_check_scratch: Vec::new(),
@@ -201,6 +218,10 @@ impl PaintState {
             let cap = (v.len().saturating_mul(2)).max(floor);
             if v.capacity() > cap { v.shrink_to(cap); }
         }
+        fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
+            v.clear();
+            if v.capacity() > floor { v.shrink_to(floor); }
+        }
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap { m.shrink_to(cap); }
@@ -220,8 +241,15 @@ impl PaintState {
         shrink_vec(&mut self.layer_paint_order, 32);
         shrink_vec(&mut self.lifted_anchors, 16);
         shrink_vec(&mut self.dissolve_scratch, 32);
-        shrink_vec(&mut self.glyph_scratch, 64);
-        shrink_vec(&mut self.deco_scratch, 32);
+        shrink_clear(&mut self.glyph_scratch, 64);
+        shrink_clear(&mut self.deco_scratch, 32);
+        shrink_clear(&mut self.pill_icons_scratch, 16);
+        shrink_clear(&mut self.pill_images_scratch, 16);
+        shrink_clear(&mut self.bare_scratch, 16);
+        shrink_clear(&mut self.bare_all_scratch, 16);
+        shrink_clear(&mut self.pages_scratch, 16);
+        shrink_clear(&mut self.quad_inst_scratch, 64);
+        shrink_clear(&mut self.extra_carets_scratch, 8);
         shrink_vec(&mut self.layer_scratch, 32);
         shrink_vec(&mut self.cache_live_scratch, 32);
         shrink_vec(&mut self.cache_check_scratch, 32);
@@ -298,6 +326,11 @@ impl PaintState {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::runtime) fn keep_last_kept(&self) -> usize {
+        self.keep.last_kept
+    }
+
     /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch for this runtime.
     /// No-op in release builds.
     #[inline]
@@ -330,6 +363,10 @@ impl PaintState {
             return false;
         }
         self.wayland_blur_materials = on;
+        if !on {
+            self.has_materials = false;
+            self.wayland_material_blurs.clear();
+        }
         true
     }
 
@@ -348,7 +385,7 @@ impl PaintState {
     }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
-    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) fn has_compositor_markers(&self) -> bool {
         self.has_compositor_markers
@@ -459,6 +496,10 @@ impl PaintState {
     #[inline]
     pub(in crate::runtime) fn take_cycle_check_clock(&mut self) -> Option<f64> {
         self.keep.cycles.check_clock.take()
+    }
+
+    pub(in crate::runtime) fn take_cycle_check_t(&mut self) -> Option<f64> {
+        self.keep.cycles.check_t.take()
     }
 
     #[inline]

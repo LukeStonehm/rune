@@ -10,7 +10,7 @@ use super::stream::{
     BeginDecision, FinishOutcome, PendingTarget, Phase, SelectedFrame, SlotEffect, SlotEvent,
     SlotState, Snapshot, StreamMotion, is_strictly_between,
 };
-use super::worker::{CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
+use super::worker::{self, CONTENDED_TURN_FRAMES, FrameCursor, FrameSource, MAX_DECODERS, MAX_DECODER_BYTES, WorkerCmd, WorkerEngine};
 use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
@@ -731,7 +731,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
     );
     assert_eq!(eager_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&eager_scaled.0, &still_scaled.0), "streaming threshold isolates cache keys");
+    assert!(!Arc::ptr_eq(eager_scaled.state(), still_scaled.state()), "streaming threshold isolates cache keys");
     let m_es = eager_scaled.decoded().unwrap().unwrap().motion.as_ref().expect("scaled animation enabled");
     assert!(!m_es.is_stream(), "small scaled animation fits under 4 MiB threshold and stays eager");
     assert_eq!(m_es.eager_frames().unwrap().len(), 3);
@@ -744,7 +744,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
         ImageLimits::new().with_stream_animations_over(0),
     );
     assert_eq!(streamed_scaled.wait(), Ok([32, 16]));
-    assert!(!Arc::ptr_eq(&streamed_scaled.0, &eager_scaled.0));
+    assert!(!Arc::ptr_eq(streamed_scaled.state(), eager_scaled.state()));
     assert!(streamed_scaled.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
     assert!(streamed_scaled.is_animated());
     let base_bytes = streamed_scaled.decoded_bytes();
@@ -754,7 +754,7 @@ fn streaming_threshold_controls_eager_vs_streamed_for_full_and_scaled_loads() {
     // 5. load_with_limits with 0-byte threshold streams at full [128, 64].
     let streamed_full = cache.load_with_limits(gif.clone(), ImageLimits::new().with_stream_animations_over(0));
     assert_eq!(streamed_full.wait(), Ok([128, 64]));
-    assert!(!Arc::ptr_eq(&streamed_full.0, &eager_full.0));
+    assert!(!Arc::ptr_eq(streamed_full.state(), eager_full.state()));
     assert!(streamed_full.decoded().unwrap().unwrap().motion.as_ref().unwrap().is_stream());
 
     // 6. Drive real playback of streamed_scaled through ImageAtlas and verify frames 0, 1, 2 pixels!
@@ -916,4 +916,25 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let page_rgba = atlas.read_page_rgba(placed.page);
     let off = ((placed.rect[1] * atlas.pages[placed.page].width + placed.rect[0]) * 4) as usize;
     assert_eq!(&page_rgba[off..off + 4], &[255, 0, 0, 255]);
+}
+
+// --- Part C: worker spawn failure ---
+
+#[test]
+fn worker_stop_takes_its_queue_before_dropping_it() {
+    // Dropping the last `Arc<StreamMotion>` takes the worker lock through
+    // `StreamMotion::drop`'s `release_if_running`, so commands dropped while the lock is held
+    // deadlock the whole image worker. Stopping the worker must hand the queue back instead.
+    let stream = make_test_stream(3);
+    let lock = worker::test_running_queue(vec![
+        WorkerCmd::Decode { stream: Arc::clone(&stream), generation: 0 },
+        WorkerCmd::Release { id: stream.id, before_generation: 0 },
+    ]);
+    let abandoned = worker::stop_and_take(&lock);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false), "the queue is drained and the worker stopped");
+    assert!(lock.try_lock().is_ok(), "the lock is free while the abandoned commands are alive");
+    drop(abandoned);
+    // Dropping the stream afterwards unqueues nothing: the worker is already stopped.
+    drop(stream);
+    assert_eq!(lock.lock().unwrap().test_state(), (0, false));
 }

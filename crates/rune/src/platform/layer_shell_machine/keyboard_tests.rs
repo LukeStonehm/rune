@@ -350,11 +350,12 @@ fn dead_key_compose_emits_composed_text_and_suppresses_composing_and_cancelled()
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some(String::new())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
     assert_eq!(key_event_with_compose(ComposeOutcome::Composed(Some("\x07".into())), None, 'a' as u32, "a".into(), none, Some(PhysicalKeyCode::KeyA)), None);
 
-    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) but still delivers named keys (Escape/Backspace).
+    // Cancelled compose suppresses uncomposed letters (e.g. dead_acute + q) and Escape (which only
+    // cancels the pending dead key), while still delivering other named keys such as Backspace.
     assert_eq!(key_event_with_compose(ComposeOutcome::Cancelled, None, 'q' as u32, "q".into(), none, Some(PhysicalKeyCode::KeyQ)), None);
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Escape), 0x1b, "\x1b".into(), none, Some(PhysicalKeyCode::Escape)),
-        Some(KeyEvent { key: Key::Escape, mods: none })
+        None
     );
     assert_eq!(
         key_event_with_compose(ComposeOutcome::Cancelled, Some(Key::Backspace), 0x08, "\x08".into(), none, Some(PhysicalKeyCode::Backspace)),
@@ -460,4 +461,20 @@ fn physical_text_matches_window_host_for_chords_control_keys_and_compose() {
     assert_eq!(composed_shift.as_deref(), Some("É"));
     assert_eq!(consumed_from(false, shift, composed_shift.as_deref(), Some("e")), shift);
     assert_eq!(physical_text(false, &ComposeOutcome::Composed(Some("é".into())), "e", "e"), None);
+}
+
+#[test]
+fn a_wire_key_that_overflows_the_xkb_offset_is_dropped() {
+    use super::keyboard::xkb_keycode;
+
+    // Wire keys are evdev codes, offset by 8 into XKB's keycode space.
+    assert_eq!(xkb_keycode(0), Some(8));
+    assert_eq!(xkb_keycode(1), Some(9));
+    assert_eq!(xkb_keycode(30), Some(38));
+
+    // The last eight values would overflow and alias keycode 7 (or panic on the addition).
+    assert_eq!(xkb_keycode(u32::MAX), None);
+    assert_eq!(xkb_keycode(u32::MAX - 7), None);
+    assert_eq!(xkb_keycode(u32::MAX - 8), Some(u32::MAX));
+    assert_eq!(xkb_keycode(u32::MAX - 9), Some(u32::MAX - 1));
 }

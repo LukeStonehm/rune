@@ -10,12 +10,12 @@ mod spec;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{El, Icon, KeyEvent, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
+use rune::{Color, El, Icon, KeyEvent, SelectionStyle, TextEdit, TextStyle, Tx, el, icon, row, text, text_input};
 
 use self::bind::{Bind, Erased, FocusFn, KeyFn, LensFn, ValueFn, erase_lens, state, typed};
 use self::draft::{DraftEvent, DraftState};
 use self::spec::{Spec, format_number, normalize_zero};
-use crate::controls::text_input::{kit_rich_style, name_field, shell};
+use crate::controls::text_input::{field_shell, kit_rich_style, name_field};
 use crate::{Kit, State, glyphs};
 
 /// State for an editable [`NumberField`]: owns the [`TextEdit`] buffer alongside the last
@@ -152,6 +152,10 @@ pub struct NumberField {
     plain: bool,
     invalid: bool,
     read_only: bool,
+    caret_color: Option<Color>,
+    caret_blink: Option<bool>,
+    selection_color: Option<Color>,
+    selection_style: Option<SelectionStyle>,
     visual_state: State,
     lens: Option<LensFn>,
     on_change: Option<ValueFn>,
@@ -187,6 +191,10 @@ impl NumberField {
             plain: false,
             invalid: false,
             read_only: false,
+            caret_color: None,
+            caret_blink: None,
+            selection_color: None,
+            selection_style: None,
             visual_state: State::Rest,
             lens: None,
             on_change: None,
@@ -337,19 +345,41 @@ impl NumberField {
         self
     }
 
-    /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-    pub fn state(mut self, state: State) -> Self {
-        self.visual_state = state;
+    /// Overrides the insertion caret colour, keeping the kit's selection highlight
+    /// ([`El::caret_color`](rune::El::caret_color)). Defaults to the field's text colour.
+    pub fn caret_color(mut self, color: Color) -> Self {
+        self.caret_color = Some(color);
         self
     }
 
-    /// Disables the field, dimming it and stripping all input and assistive handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        if disabled {
-            self.visual_state = State::Disabled;
-        }
+    /// Whether the insertion caret blinks while focused ([`El::caret_blink`](rune::El::caret_blink)).
+    /// On by default; pass `false` for a steady caret.
+    pub fn caret_blink(mut self, on: bool) -> Self {
+        self.caret_blink = Some(on);
         self
     }
+
+    /// Overrides the text selection highlight colour, keeping the caret colour
+    /// ([`El::selection_color`](rune::El::selection_color)). Defaults to [`Kit::selection`].
+    pub fn selection_color(mut self, color: Color) -> Self {
+        self.selection_color = Some(color);
+        self
+    }
+
+    /// Active and inactive selection highlight and glyph ink
+    /// ([`El::selection_style`](rune::El::selection_style)). Takes precedence over
+    /// [`Self::selection_color`].
+    pub fn selection_style(mut self, style: SelectionStyle) -> Self {
+        self.selection_style = Some(style);
+        self
+    }
+
+    crate::controls::state_setters!(
+        visual_state;
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        ;
+        /// Disables the field, dimming it and stripping all input and assistive handlers.
+    );
 
     /// Binds this field to its [`NumberFieldState`] in the application state.
     pub fn on_edit<S: 'static>(
@@ -434,6 +464,18 @@ impl NumberField {
             .rich_style(kit_rich_style(k))
             .placeholder(self.placeholder.clone(), hint)
             .caret(ink, k.selection());
+        if let Some(color) = self.caret_color {
+            field = field.caret_color(color);
+        }
+        if let Some(blink) = self.caret_blink {
+            field = field.caret_blink(blink);
+        }
+        if let Some(color) = self.selection_color {
+            field = field.selection_color(color);
+        }
+        if let Some(sel_style) = self.selection_style {
+            field = field.selection_style(sel_style);
+        }
         field = name_field(field, self.label.as_deref(), &self.placeholder, self.description.as_deref(), disabled)
             .invalid(show_invalid)
             .read_only(self.read_only);
@@ -531,14 +573,7 @@ impl NumberField {
             box_el = box_el.child(row().key("stepper").gap(2.0).self_center().center_y().child(dec).child(inc));
         }
 
-        if self.plain {
-            let e = match k.forced {
-                Some(highlight) if self.state.edit.focused && !disabled => box_el.outline(2.0, 2.0, highlight),
-                _ => box_el,
-            };
-            return k.disabled_dim(e, disabled);
-        }
-        shell(k, box_el, self.visual_state, show_invalid, self.state.edit.focused && !disabled)
+        field_shell(k, box_el, self.plain, self.visual_state, show_invalid, self.state.edit.focused)
     }
 }
 

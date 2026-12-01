@@ -229,11 +229,13 @@ impl RuntimeCore {
         };
         let check_pill = direct && !shift;
         self.edit.input_click.capture = Capture::Held { dragging: Some(path.clone()) };
+        self.edit.caret_blink.activity();
         self.edit.input_click.steps.push_back((path.clone(), Step::Down { clicks, shift, check_pill, touch }));
         self.frame.queue.push(Action::Focus(path, x, y));
         clicks
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hold_input_press(&mut self, ji: usize, (x, y): (f32, f32), down_at: f64, second: bool, link: Option<usize>, clicks: u32, touch: bool) {
         // Its text drew scaled or rotated with its box: map the press back to the rest layout.
         let [lx, ly] = self.to_local(ji, x, y);

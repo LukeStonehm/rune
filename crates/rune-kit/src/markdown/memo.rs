@@ -284,10 +284,10 @@ thread_local! {
     static BLOCK_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[doc(hidden)]
-pub fn reset_block_builds() { BLOCK_BUILDS.set(0); }
-#[doc(hidden)]
-pub fn block_builds() -> usize { BLOCK_BUILDS.get() }
+#[cfg(test)]
+pub(super) fn reset_block_builds() { BLOCK_BUILDS.set(0); }
+#[cfg(test)]
+pub(super) fn block_builds() -> usize { BLOCK_BUILDS.get() }
 pub(super) fn note_block_build() { BLOCK_BUILDS.set(BLOCK_BUILDS.get() + 1); }
 
 pub(super) fn with_renderer<R>(r: &Renderer, f: impl FnOnce() -> R) -> R {
@@ -307,7 +307,7 @@ fn compute_base(r: &Renderer) -> (u64, u64) {
         #[cfg(feature = "mermaid")]
         diagram_frame: _,
         code_frame: _, diff_frame: _, quote_frame: _, images: _, on_image: _,
-        tentative: _, current_block_key: _, flow: _,
+        tentative: _, current_block_key: _, trailing_last_line: _, flow: _,
     } = r;
     let mut h = PairHasher::new();
     (s, highlights, reveal.to_bits(), [*streaming, *tasks_read_only, *selectable, *scroll_wide, *wrap_anywhere, *hard_breaks, *link_menu],
@@ -444,8 +444,9 @@ impl Renderer {
         if !self.can_memo_links(!resolved.links.is_empty()) { return false; }
         (1u8, &*resolved).hash(h);
         self.hash_emoji(inl, h);
+        let code_ranges = self.code_link_ranges(&resolved);
         for (a, b, url) in &resolved.links {
-            self.code_link_color(*a, *b, &resolved).hash(h);
+            self.code_link_color_in(*a, *b, &code_ranges, &resolved.links).hash(h);
             self.hash_link_url(url, h);
         }
         true

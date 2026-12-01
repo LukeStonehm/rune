@@ -53,6 +53,8 @@ pub(crate) struct TxCold {
     pub(crate) copy_image_callback: Option<CopyImageCallback>,
     pub(crate) superseded_copy_images: Vec<CopyImageCallback>,
     pub(crate) paste: bool,
+    /// `Tx::offer_primary_selection`.
+    pub(crate) primary_selection: Option<crate::clipboard::tx::PrimaryProvider>,
     pub(crate) clipboard_reads: Vec<ClipboardRead>,
     pub(crate) pick_reads: Vec<PickRead>,
     pub(crate) clear_secret: bool,
@@ -77,6 +79,10 @@ pub(crate) struct TxCold {
     pub(crate) color_scheme: Option<crate::ColorScheme>,
     pub(crate) window_backdrop: Option<crate::WindowBackdrop>,
     pub(crate) resize_anchor: Option<crate::ResizeAnchor>,
+    pub(crate) window_size_limits: Option<crate::window::spec::WindowSizeLimits>,
+    /// `Tx::set_window_aspect_ratio`: `Some(Some((w, h)))` sets, `Some(None)` clears.
+    pub(crate) window_aspect_ratio: Option<Option<(f32, f32)>>,
+
     /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
     pub(crate) represented_file: Option<Option<std::path::PathBuf>>,
     /// `Tx::set_document_edited`.
@@ -175,6 +181,7 @@ impl TxCold {
         self.tail_rooms.extend(one.tail_rooms);
         self.pick_reads.extend(one.pick_reads);
         self.paste |= one.paste;
+        if one.primary_selection.is_some() { self.primary_selection = one.primary_selection; }
         self.clipboard_reads.extend(one.clipboard_reads);
         if let Some(one) = one.trace {
             let trace = self.trace.get_or_insert_with(Default::default);
@@ -219,6 +226,9 @@ impl TxCold {
         if one.color_scheme.is_some() { self.color_scheme = one.color_scheme; }
         if one.window_backdrop.is_some() { self.window_backdrop = one.window_backdrop; }
         if one.resize_anchor.is_some() { self.resize_anchor = one.resize_anchor; }
+        if one.window_size_limits.is_some() { self.window_size_limits = one.window_size_limits; }
+        if one.window_aspect_ratio.is_some() { self.window_aspect_ratio = one.window_aspect_ratio; }
+
         if one.represented_file.is_some() { self.represented_file = one.represented_file; }
         if one.document_edited.is_some() { self.document_edited = one.document_edited; }
         if one.announce.is_some() { self.announce = one.announce; }

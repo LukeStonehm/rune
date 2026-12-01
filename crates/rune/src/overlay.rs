@@ -72,7 +72,7 @@ mod app;
 #[path = "overlay/cpu.rs"]
 mod cpu;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "overlay/draw.rs"]
+#[path = "overlay/draw/mod.rs"]
 mod draw;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/frame.rs"]
@@ -83,7 +83,7 @@ mod gpu_loss;
 #[cfg(not(target_arch = "wasm32"))]
 use frame::{OverlayRenderArgs, idle_after, render_frame, step};
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "overlay/input.rs"]
+#[path = "overlay/input/mod.rs"]
 mod input;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod keys;
@@ -111,10 +111,10 @@ mod presence;
 use presence::{Presence, Release};
 mod requests;
 use requests::{KeyRequest, Requests, Visibility};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retire_tests;
 #[cfg(not(target_arch = "wasm32"))]
-mod retire;
-#[cfg(not(target_arch = "wasm32"))]
-use retire::Retire;
+use crate::window::retire::Retire;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "overlay/surface.rs"]
 mod surface;
@@ -663,6 +663,7 @@ impl<T: 'static> OverlayHandle<T> {
 /// An overlay before the event loop runs: the shell gives it a wake-up and the GPU pool.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) trait PendingOverlay: AnyHost {
+    fn set_app_wake_gate(&mut self, gate: crate::window::WakeGate);
     fn connect(&mut self, wake: Waker, frame_wake: Waker, slot_wake: Waker, gpu: Rc<RefCell<Weak<Gpu>>>);
     fn inherit_font_smoothing(&mut self, mode: crate::FontSmoothing);
     fn inherit_wheel_glide(&mut self, on: bool);
@@ -730,10 +731,6 @@ struct Live {
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     materials: crate::system_material::windows::Materials,
-    /// Rune-owned DirectComposition visual hosting the overlay's DX12 swap chain when
-    /// `windows-system-material` is enabled.
-    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-    handover: Option<crate::platform::win32::dcomp_handover::Handover>,
     /// Whether the swap chain can take the next frame, and the wait when it can't
     /// (`window::slot`). Before the surface so an outstanding wait goes first.
     #[cfg(target_os = "windows")]
@@ -744,6 +741,11 @@ struct Live {
     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// Rune-owned DirectComposition visual hosting the overlay's DX12 swap chain when
+    /// `windows-system-material` is enabled. Declared after `surface` and before `backing` so the
+    /// swap chain drops before the visual detaches and the HWND destroys.
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    handover: Option<crate::platform::win32::dcomp_handover::Handover>,
     backing: Backing,
     scale: f32,
 }
@@ -821,6 +823,8 @@ pub(in crate::overlay) struct OverlayCore {
     backoff: crate::window::Backoff,
     /// When a hidden retained overlay commits the changes it hasn't yet.
     hidden_pace: crate::window::HiddenPace,
+    /// Coalescing gate for this overlay's `WakeEvent::App` lane when connected to the event loop.
+    app_woken: Option<crate::window::WakeGate>,
     #[cfg(target_os = "macos")]
     frame_wake: Option<Waker>,
     /// Windows: asks the loop for the frame whose swap chain has room (`WakeEvent::FrameSlot`).
@@ -835,15 +839,9 @@ pub(in crate::overlay) struct OverlayCore {
     pointer_owner: pointer_inject::PointerOwnership,
     /// The effect pipelines this overlay's renderer compiles ahead of their first use.
     prewarm_effects: crate::PrewarmEffects,
-    /// Shared terminal GPU-loss latch inherited from the owning `App` when `GpuLossPolicy::Terminal`.
-    gpu_loss_latch: Option<Arc<crate::render::loss_latch::GpuLossLatch>>,
-    /// Drop guard unregistering this overlay's wake hook from `gpu_loss_latch` on close or drop.
-    gpu_loss_wake: Option<crate::render::loss_latch::WakeGuard>,
-    /// Whether terminal GPU teardown has already run on this overlay.
-    terminal_gpu_entered: bool,
-    /// Tracks whether a `wgpu::SurfaceTexture` acquired from this overlay's surface is alive on
-    /// the stack so surface/GPU teardown never runs before the frame's texture drops.
-    frame_teardown: crate::render::loss_latch::FrameTeardownState,
+    /// The terminal GPU-loss latch shared with the owning `App` under `GpuLossPolicy::Terminal`,
+    /// this overlay's wake hook on it, and whether a frame's `SurfaceTexture` is alive.
+    terminal_loss: crate::render::loss_latch::TerminalLoss,
     /// `ConfiguredOverlay::frame_latency`, read when the surface is made.
     pub(in crate::overlay) frame_latency: Option<u32>,
     /// `ConfiguredOverlay::wide_color`, read when the surface is made.
@@ -976,6 +974,7 @@ impl OverlayCore {
             prime: crate::window::Prime::Steady,
             backoff: Default::default(),
             hidden_pace: Default::default(),
+            app_woken: None,
             #[cfg(target_os = "macos")]
             frame_wake: None,
             #[cfg(target_os = "windows")]
@@ -985,10 +984,8 @@ impl OverlayCore {
             position_owner: input::PositionOwner::Managed,
             pointer_owner: pointer_inject::PointerOwnership::Idle,
             prewarm_effects: crate::PrewarmEffects::NONE,
-            gpu_loss_latch: None,
-            gpu_loss_wake: None,
-            terminal_gpu_entered: false,
-            frame_teardown: crate::render::loss_latch::FrameTeardownState::Idle,
+            terminal_loss: crate::render::loss_latch::TerminalLoss::new(crate::GpuLossPolicy::Recover, None)
+                .lost_reason("its GPU device was lost"),
             frame_latency: None,
             wide_color: false,
             vsync: true,
@@ -1070,18 +1067,15 @@ impl OverlayCore {
                 return;
             }
             let Some(live) = self.surface.live() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let Some(window) = live.backing.window() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let Some(hwnd) = crate::platform::win32::hwnd(window) else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
+                rt.clear_window_backdrop();
                 return;
             };
             let inputs = crate::platform::win32::backdrop::BackdropInputs {
@@ -1112,9 +1106,7 @@ impl OverlayCore {
         {
             let requested = self.window_backdrop;
             let Some(live) = self.surface.live_mut() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             };
             let is_wayland_live = match &live.backing {
@@ -1126,9 +1118,7 @@ impl OverlayCore {
                 if let Some(blur) = live.wayland_backdrop.as_mut() {
                     blur.mark_closed();
                 }
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             }
             let alpha_mode = Some(live.config.alpha_mode);
@@ -1151,9 +1141,7 @@ impl OverlayCore {
                 };
             }
             let Some(blur) = live.wayland_backdrop.as_mut() else {
-                rt.set_window_backdrop(crate::WindowBackdrop::None);
-                rt.set_window_backdrop_supported_mask(0);
-                rt.set_wayland_blur_materials(false);
+                rt.clear_wayland_backdrop();
                 return;
             };
             let scale = if live.scale > 0.0 { live.scale } else { 1.0 };
@@ -1162,7 +1150,7 @@ impl OverlayCore {
                 scale,
                 0.0,
             );
-            let outcome = blur.sync_with_materials(
+            let outcome = blur.sync_backdrop(
                 requested,
                 true,
                 alpha_mode,
@@ -1431,7 +1419,7 @@ impl OverlayCore {
     /// The display containing `point` when a window-backed `UnderPointer` overlay isn't on it.
     fn pointer_display_away(&self, event_loop: &ActiveEventLoop, point: (i32, i32)) -> Option<winit::monitor::MonitorHandle> {
         if self.options.display != DisplayTarget::UnderPointer { return None; }
-        let Some(window) = self.live_window() else { return None };
+        let window = self.live_window()?;
         event_loop.available_monitors().find(|m| {
             let (p, s) = (m.position(), m.size());
             point.0 >= p.x && point.1 >= p.y && i64::from(point.0) < i64::from(p.x) + i64::from(s.width)
@@ -1482,6 +1470,30 @@ mod state_walk_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "overlay/lost_release_tests.rs"]
 mod lost_release_tests;
+
+#[cfg(test)]
+#[path = "overlay/drag_out_tests.rs"]
+mod drag_out_tests;
+
+#[cfg(test)]
+#[path = "overlay/fade_tests.rs"]
+mod fade_tests;
+
+#[cfg(test)]
+#[path = "overlay/handle_tests.rs"]
+mod handle_tests;
+
+#[cfg(test)]
+#[path = "overlay/occlusion_tests.rs"]
+mod occlusion_tests;
+
+#[cfg(test)]
+#[path = "overlay/reveal_tests.rs"]
+mod reveal_tests;
+
+#[cfg(test)]
+#[path = "overlay/wake_tests.rs"]
+mod wake_tests;
 
 /// A Windows overlay's alpha (255 opaque) at `now`, fading out linearly over `length` until `end`.
 #[cfg(any(target_os = "windows", test))]

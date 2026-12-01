@@ -62,6 +62,7 @@ fn image(texture: &wgpu::Texture, mip: u32, origin: Origin3d) -> wgpu::TexelCopy
     wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin, aspect: wgpu::TextureAspect::All }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, l: TexelCopyBufferLayout, dst: &wgpu::Texture, mip: u32, origin: Origin3d, extent: Extent3d) {
     let mut enc = device.create_command_encoder(&Default::default());
     enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: src, layout: l }, image(dst, mip, origin), extent);
@@ -69,6 +70,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Buffer, l: Tex
 }
 
 /// The region read back into a fresh zeroed buffer of `len` bytes laid out as `l`.
+#[allow(clippy::too_many_arguments)]
 fn download(device: &wgpu::Device, queue: &wgpu::Queue, src: &wgpu::Texture, mip: u32, origin: Origin3d, extent: Extent3d, l: TexelCopyBufferLayout, len: u64) -> Vec<u8> {
     let dst = buffer(device, len, B::COPY_SRC | B::COPY_DST);
     let mut enc = device.create_command_encoder(&Default::default());
@@ -542,7 +544,7 @@ fn sampled_queries(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::QuerySet
 #[test]
 #[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
 fn keep_resolve_query_set_writing_only_its_range() {
-    let (device, queue) = timed();
+    let Some((device, queue)) = timed() else { return };
     let queries = sampled_queries(&device, &queue);
     let data = pattern(512, 31);
     let dst = buffer(&device, 512, B::QUERY_RESOLVE | B::COPY_SRC | B::COPY_DST);
@@ -556,37 +558,61 @@ fn keep_resolve_query_set_writing_only_its_range() {
     let got = read(&device, &queue, &dst);
     assert_eq!(&got[..256], &data[..256], "the bytes before the range");
     assert_eq!(&got[272..], &data[272..], "the bytes after the range");
-    let ticks: Vec<u64> = got[256..272].chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+    let ticks: Vec<u64> = got[256..272].as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect();
     assert!(ticks[0] != 0 && ticks[0] <= ticks[1], "the pass's boundaries, in order: {ticks:?}");
 }
 
+/// Calls `resolve_query_set` with invalid arguments and asserts it panics with `expected`,
+/// skipping cleanly when the host Metal adapter does not expose `TIMESTAMP_QUERY` (such as
+/// paravirtualized macOS CI GPUs). Pure validation is always covered by
+/// `write_check_tests::query_resolves_match_wgpu_core`.
 #[track_caller]
-fn resolve(usage: B, len: u64, range: std::ops::Range<u32>, offset: u64) {
-    let (device, _queue) = timed();
+fn reject_resolve(usage: B, len: u64, range: std::ops::Range<u32>, offset: u64, expected: &str) {
+    let Some((device, _queue)) = timed() else { return };
     let queries = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 4 });
     let dst = buffer(&device, len, usage);
-    let mut enc = device.create_command_encoder(&Default::default());
-    enc.resolve_query_set(&queries, range, &dst, offset);
+    let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.resolve_query_set(&queries, range, &dst, offset);
+    })) else {
+        panic!("resolve_query_set should panic ({expected})");
+    };
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(msg.contains(expected), "expected panic containing {expected:?}, got {msg:?}");
 }
 
 #[test]
-#[should_panic(expected = "resolve_query_set: invalid resolve (UnalignedResolve)")]
-fn reject_a_resolve_at_an_unaligned_offset() { resolve(B::QUERY_RESOLVE, 1024, 0..2, 8) }
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn reject_a_resolve_at_an_unaligned_offset() {
+    reject_resolve(B::QUERY_RESOLVE, 1024, 0..2, 8, "resolve_query_set: invalid resolve (UnalignedResolve)");
+}
 
 #[test]
-#[should_panic(expected = "resolve_query_set: invalid resolve (Usage)")]
-fn reject_a_resolve_without_query_resolve() { resolve(B::COPY_DST | B::COPY_SRC, 1024, 0..2, 0) }
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn reject_a_resolve_without_query_resolve() {
+    reject_resolve(B::COPY_DST | B::COPY_SRC, 1024, 0..2, 0, "resolve_query_set: invalid resolve (Usage)");
+}
 
 /// Before, `resolveCounters` read past the end of the counter sample buffer.
 #[test]
-#[should_panic(expected = "resolve_query_set: invalid resolve (QueryRange)")]
-fn reject_a_resolve_past_the_query_set() { resolve(B::QUERY_RESOLVE, 1024, 2..6, 0) }
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn reject_a_resolve_past_the_query_set() {
+    reject_resolve(B::QUERY_RESOLVE, 1024, 2..6, 0, "resolve_query_set: invalid resolve (QueryRange)");
+}
 
 #[test]
-#[should_panic(expected = "resolve_query_set: invalid resolve (QueryRange)")]
-fn reject_an_empty_resolve_past_the_query_set() { resolve(B::QUERY_RESOLVE, 1024, 5..5, 0) }
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn reject_an_empty_resolve_past_the_query_set() {
+    reject_resolve(B::QUERY_RESOLVE, 1024, 5..5, 0, "resolve_query_set: invalid resolve (QueryRange)");
+}
 
 /// Before, `resolveCounters` wrote past the end of the destination.
 #[test]
-#[should_panic(expected = "resolve_query_set: invalid resolve (OutOfBounds)")]
-fn reject_a_resolve_past_the_destination() { resolve(B::QUERY_RESOLVE, 256 + 24, 0..4, 256) }
+#[cfg_attr(target_abi = "sim", ignore = "the iOS simulator samples no GPU counters")]
+fn reject_a_resolve_past_the_destination() {
+    reject_resolve(B::QUERY_RESOLVE, 256 + 24, 0..4, 256, "resolve_query_set: invalid resolve (OutOfBounds)");
+}

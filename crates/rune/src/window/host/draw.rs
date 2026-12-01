@@ -9,6 +9,7 @@ use super::render::{
     record_trace_frame, render_window_frame, submit_and_present_window,
 };
 use super::stepping::FrameMove;
+use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
     self, Acquire, FrameHost, Gate, PostStepCheck, ReacquireReason, RenderPrep, StepInfo,
@@ -281,7 +282,7 @@ impl FrameHost for WindowFrame<'_> {
             return Gate::Skip;
         }
         // A covered window's owed frame shows the settled state, as its first one uncovered does.
-        if owed { self.host.app.rt_mut().settle_all(); }
+        if owed { self.host.app.rt_mut().settle_reveal(); }
         // A missed frame's retry, or the timer pacing unpaced motion: input waits for it, and
         // `new_events` runs due timers meanwhile.
         if !self.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
@@ -408,19 +409,29 @@ impl FrameHost for WindowFrame<'_> {
         let (Some(l), Some((_, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else { return Gate::Skip };
         // Only the window's loops asked for this frame (`LoopFrame`): a step of them may stand
         // for the whole of it (`Runtime::loop_step`), drawn only where they draw (`arm_loop`).
-        let only_loops = l.loop_frame.only_loops();
-        if !only_loops { self.state.profile.set_loop_why("something reached the window"); }
+        let untouched = l.loop_frame.only_loops();
+        if !untouched { self.state.profile.set_loop_why("something reached the window"); }
         // The app's waker ran and its event is still on its way: what it brought may be readable now.
-        let only_loops = only_loops && !self.host.app_woken.load(Ordering::Acquire);
-        if !only_loops { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
-        #[cfg(target_os = "windows")]
-        let only_loops = only_loops && !hidden && !live_resize && self.host.trace.is_none() && self.host.args.trace.is_none()
-            && self.host.app.rt().host.window_frame.is_none() && !FrameMove::moving(&self.host.frame_move) && !self.host.app.compositor_animating();
+        let app_wake_pending = self.host.app_woken.is_pending();
+        if untouched && app_wake_pending { self.state.profile.set_loop_why_if_none("an app wake on its way"); }
+        #[cfg(target_os = "macos")]
+        let native_blocking = self.state.shown.is_some() || l.native.materials.native();
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        let only_loops = only_loops && !l.native.materials.native();
-        #[cfg(not(target_os = "windows"))]
-        let only_loops = only_loops && false;
-        self.state.only_loops = only_loops;
+        let native_blocking = l.native.materials.native();
+        #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
+        let native_blocking = false;
+        self.state.only_loops = crate::window::surface::LoopGate {
+            untouched,
+            app_wake_pending,
+            hidden,
+            live_resize,
+            tracing: self.host.trace.is_some() || self.host.args.trace.is_some(),
+            window_frame_pending: self.host.app.rt().host.window_frame.is_some(),
+            frame_moving: FrameMove::moving(&self.host.frame_move),
+            compositor_animating: self.host.app.compositor_animating(),
+            native_blocking,
+        }
+        .allowed();
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && l.presented.is_some()
@@ -554,6 +565,27 @@ impl FrameHost for WindowFrame<'_> {
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
             return Acquire::Missed(Missed::Unconfigured);
         };
+        let inner = l.window.inner_size();
+        match prepare_window_acquire(
+            l.minimized(),
+            (inner.width, inner.height),
+            (l.config.width, l.config.height),
+            l.surface_ok,
+            crate::window::surface::max_surface_dim(Some(gpu)),
+        ) {
+            AcquirePrep::SkipOccluded => {
+                self.host.meter.skipped();
+                return Acquire::Missed(Missed::Occluded);
+            }
+            AcquirePrep::Reconfigure(width, height) => {
+                let _ = l.resize_surface(Some(gpu), winit::dpi::PhysicalSize::new(width, height));
+                if !l.surface_ok {
+                    self.host.meter.failed(Missed::Unconfigured);
+                    return Acquire::Missed(Missed::Unconfigured);
+                }
+            }
+            AcquirePrep::Ready => {}
+        }
         #[cfg(target_os = "macos")]
         l.restore_hidden_drawable();
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
@@ -577,7 +609,7 @@ impl FrameHost for WindowFrame<'_> {
             {
                 // Uncovered after a missed frame said it was occluded.
                 self.host.app.set_live_visible(true);
-                self.host.app.rt_mut().settle_all();
+                self.host.app.rt_mut().settle_reveal();
                 #[cfg(target_os = "macos")]
                 if l.native.pacing.is_none() && !self.host.pacing_waits {
                     l.native.pacing = crate::platform::display_link::DisplayLink::new(&l.window, self.host.frame_wake.clone())
@@ -605,7 +637,7 @@ impl FrameHost for WindowFrame<'_> {
         self.host.app.rt_mut().host.window_resting = !FrameMove::moving(&self.host.frame_move) && self.host.app.rt().host.window_frame.is_none();
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
-            self.host.app.rt_mut().settle_all();
+            self.host.app.rt_mut().settle_reveal();
         }
         let stepped = if self.state.only_loops { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
@@ -676,6 +708,7 @@ impl FrameHost for WindowFrame<'_> {
                     window_backdrop,
                     mode: l.native.materials.mode(),
                     has_handover: l.native.mode.handover().is_some(),
+                    composition_topmost: self.host.windows_window.composition_topmost,
                     effects,
                 };
                 let native = &mut l.native;
@@ -686,6 +719,7 @@ impl FrameHost for WindowFrame<'_> {
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.host.prepare_wayland_material_blur() {
+            self.state.looped = None;
             let more = self.host.app.frame(0.0);
             info.runtime_animating |= more;
             info.animating |= more;
@@ -713,6 +747,7 @@ impl FrameHost for WindowFrame<'_> {
                 }
                 #[cfg(not(any(target_os = "macos", all(target_os = "windows", feature = "windows-system-material"))))]
                 self.host.app.rt_mut().paint.set_native_materials(true);
+                self.state.looped = None;
                 let more = self.host.app.frame(0.0);
                 info.runtime_animating |= more;
                 info.animating |= more;
@@ -925,6 +960,39 @@ fn loop_step(clock: &mut FrameClock, rt: &mut RuntimeCore, at: Instant) -> Resul
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok((patched, dt))
+}
+
+/// Pre-acquire readiness decision for a window surface before calling `surface::acquire`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AcquirePrep {
+    /// Window is minimized or has a zero-sized client rect: skip as occluded without touching wgpu.
+    SkipOccluded,
+    /// `config` already matches the clamped drawable size (or the surface is already unconfigured).
+    Ready,
+    /// `config` is stale relative to `inner_size` and must be reconfigured before acquiring.
+    Reconfigure(u32, u32),
+}
+
+/// Checks minimized / zero-sized window state and stale surface config dimensions before acquire.
+pub(super) fn prepare_window_acquire(
+    minimized: bool,
+    inner_size: (u32, u32),
+    config_size: (u32, u32),
+    surface_ok: bool,
+    max_dim: u32,
+) -> AcquirePrep {
+    if minimized || inner_size.0 == 0 || inner_size.1 == 0 {
+        return AcquirePrep::SkipOccluded;
+    }
+    if !surface_ok {
+        return AcquirePrep::Ready;
+    }
+    let target = crate::window::surface::drawable_size(Some(config_size), inner_size, max_dim);
+    if target != config_size {
+        AcquirePrep::Reconfigure(target.0, target.1)
+    } else {
+        AcquirePrep::Ready
+    }
 }
 
 /// The window's display refresh: its display link's on macOS, else the monitor's.

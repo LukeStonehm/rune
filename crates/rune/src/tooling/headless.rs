@@ -102,6 +102,7 @@ struct HeadlessConfig {
     chrome: Chrome,
     titlebar: Option<crate::Titlebar>,
     fit_height: bool,
+    resize_anchor: crate::ResizeAnchor,
     app_options: crate::WindowOptions,
     min_size: Option<(f32, f32)>,
     on_ready: Option<crate::app::OnWindow>,
@@ -117,8 +118,8 @@ struct HeadlessConfig {
 fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(secs) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()) {
-        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    if let Some(wait) = rune_core::env::var("RUNE_HEADLESS_WAIT").and_then(|s| s.parse::<f64>().ok()).and_then(|secs| std::time::Duration::try_from_secs_f64(secs).ok()) {
+        std::thread::sleep(wait);
     }
     crate::time::now()
 }
@@ -196,11 +197,11 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
         return Ok(());
     }
     let prep = HeadlessPrep::begin(&args, app.spec.size);
-    let (chrome, titlebar, fit_height) = (app.chrome, app.titlebar, app.fit_content_height);
+    let (chrome, titlebar, fit_height, resize_anchor) = (app.chrome, app.titlebar, app.fit_content_height, app.resize_anchor);
     let app_options = app.window_options.clone();
     let comp = app.compositor.take();
-    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files) = (
-        app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_open_url, app.on_open_files,
+    let (on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files) = (
+        app.on_close_request, app.on_quit_request, app.on_close, app.on_quit, app.on_reopen, app.on_power, app.on_open_url, app.on_open_files,
     );
     let on_ready = app.on_ready.take();
     let on_frame_encoded = app.on_frame_encoded.take();
@@ -225,18 +226,18 @@ fn try_headless_configured<S: 'static>(mut app: crate::app::App<S>, args: Args, 
         attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), false);
     }
     let config = HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
         min_size: spec.min_size, on_ready, on_frame_encoded, observability,
         shared_core: shared.core.clone(), shortcuts_core: shared.shortcuts.core.clone(), shortcuts, menus, wake,
     };
-    let mut typed = TypedHeadlessApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_open_url, on_open_files, settle_ready };
+    let mut typed = TypedHeadlessApp { rt, shared, comp, on_close_request, on_quit_request, on_close, on_quit, on_reopen, on_power, on_open_url, on_open_files, settle_ready };
     run_headless(prep, config, &mut typed)
 }
 
 fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn HeadlessApp) -> Result<(), String> {
     let HeadlessPrep { source, script, timeline, scale, size, dark, mut writer } = prep;
     let HeadlessConfig {
-        launched, state_ms, args, transparent, chrome, titlebar, fit_height, app_options,
+        launched, state_ms, args, transparent, chrome, titlebar, fit_height, resize_anchor, app_options,
         min_size, on_ready, on_frame_encoded, observability, shared_core, shortcuts_core, shortcuts, mut menus, wake,
     } = config;
     // A `--realtime` run stands in for a window, so it starts the app's live work as one does.
@@ -249,6 +250,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     app.rt_mut().headless_chrome(chrome, titlebar, app_options.borderless);
     app.rt_mut().transparent = transparent;
     app.rt_mut().host.set_fit_height(fit_height);
+    app.rt_mut().host.set_resize_anchor(resize_anchor);
     if let Some(bars) = args.scroll_bars { app.rt_mut().set_system_scroll_bars(bars); }
     // Only limits the app set: the canvas opens at any size, below the default minimum too.
     let limits = (app_options.min_size.or(min_size).unwrap_or((0.0, 0.0)), app_options.max_size);
@@ -264,7 +266,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     let desktop = desktop(&args, source.as_ref());
     let opened = desktop.open_at(app_options.position, size);
     app.rt_mut().set_window_origin((opened[0], opened[1]));
-    let Timeline { fps, dt, start_frame, frames, snap_frame, last_frame } = timeline;
+    let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     reports.set_refresh(Some(fps));
 
     let t0 = crate::time::now();
@@ -300,14 +302,15 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     });
     app.rt_mut().frame.enable_trace_channels(trace.is_some());
     let gate_out = std::env::var_os("RUNE_MOTION_GATE").map(std::path::PathBuf::from);
-    let gate = gate_out.as_ref().map(|_| app.new_gate(fps as f64));
+    let gate = gate_out.as_ref().map(|_| app.new_gate(fps));
     app.rt_mut().scene.store_mut().audit_retargets(trace.is_some());
     let mut strip: Vec<Vec<u8>> = Vec::new();
-    let crops_px: Vec<[u32; 4]> = args.crops.iter().map(|c| c.map(|v| (v * scale).round() as u32)).collect();
+    let crops_px = strip::crops_px(&args.crops, scale, (wp, hp)).unwrap_or_else(|e| die(&e));
     let gap = (4.0 * scale) as u32;
     let wall = crate::time::now();
     let mut next_ev = 0;
     let mut last_down = (0.0f32, 0.0f32);
+    let mut drag_target = None;
     // Events at t = 0 find keys and hit elements in a laid-out first frame, as input reaches a
     // real window only once it has drawn. That frame mounts the initial state with any queued
     // updates; frame 0 then draws the events' effects.
@@ -367,6 +370,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         start_frame,
         frames,
         snap_frame,
+        tree_frames,
         dt,
         shared_core: &shared_core,
         desktop: &desktop,
@@ -413,7 +417,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
         let real_t = k as f64 * dt;
         #[cfg(not(target_arch = "wasm32"))]
         if args.realtime {
-            let deadline = wall + std::time::Duration::from_secs_f64(real_t);
+            let deadline = std::time::Duration::try_from_secs_f64(real_t).ok().and_then(|wait| wall.checked_add(wait)).unwrap_or_else(|| die(&format!("--realtime frame {k}: {real_t} s is beyond the clock")));
             wait_realtime_tick(&state.wake, deadline, || {
                 if let Some(place) = take_requests(app, &mut menus) {
                     state.early_place = Some(place);
@@ -448,7 +452,8 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 }
                 continue;
             }
-            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down).unwrap_or_else(|msg| die(&format!("script: {msg}")));
+            if e.kind.is_down() { drag_target = None; }
+            let (x, y) = crate::tooling::script_point(app.rt(), e, last_down, &mut drag_target).unwrap_or_else(|msg| die(&format!("script: {msg}")));
             match &e.kind {
                 Kind::Mark(name) if args.realtime => {
                     use std::io::Write as _;
@@ -458,8 +463,9 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 Kind::Mark(_) => {}
                 // The one window always shows here.
                 Kind::Reopen => app.run_reopen(),
+                Kind::Power(event) => app.run_power(*event),
                 Kind::CloseRequest => { let _ = app.run_close_request(); }
-                Kind::QuitRequest => { let _ = app.run_quit_request(); }
+                Kind::QuitRequest(reason) => { let _ = app.run_quit_request(reason.unwrap_or(crate::QuitReason::User)); }
                 Kind::OpenUrl(url) => app.run_open_url(url),
                 Kind::OpenFiles(paths) => app.run_open_files(paths),
                 Kind::Shortcut(shortcut) => shortcuts_core.fire(shortcut).unwrap_or_else(|e| die(&format!("script shortcut: {e}"))),
@@ -470,6 +476,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
                 &Kind::Resize(dw, dh) => eased_input::step_resize(app.rt_mut(), &mut resize_from, (dw, dh), scale),
                 kind => {
                     if kind.is_down() { last_down = (x, y); }
+                    if kind.is_up() { drag_target = None; }
                     app.script_input(kind, (x, y));
                 }
             }
@@ -560,7 +567,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
     );
     // The tail, on a line of its own so that readers of the line above keep working: p99 over every frame, and how many
     // frames after the first (which holds the first layout and the pipelines) cost more CPU than one frame's time.
-    let budget_ms = 1000.0 / fps as f64;
+    let budget_ms = 1000.0 / fps;
     eprintln!(
         "rune: frame cpu p99 {:.3} ms, over budget {} of {} frames after the first ({budget_ms:.2} ms a frame at {fps} fps)",
         q(&mut sorted, 0.99),
@@ -591,7 +598,7 @@ fn run_headless(prep: HeadlessPrep, config: HeadlessConfig, app: &mut dyn Headle
 }
 
 /// Which frames a headless run renders and dumps.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Timeline {
     pub fps: f64,
     pub dt: f64,
@@ -599,6 +606,8 @@ pub(crate) struct Timeline {
     /// Frames dumped from `start_frame` (0 when nothing is dumped).
     pub frames: usize,
     pub snap_frame: usize,
+    /// `(frame, index)` pairs from `--tree-at`, in argument order.
+    pub tree_frames: Vec<(usize, usize)>,
     pub last_frame: usize,
 }
 
@@ -647,8 +656,13 @@ impl Timeline {
             script_end + 1.0
         });
         let snap_frame = (snap_t * fps).round() as usize;
-        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1);
-        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, last_frame })
+        let tree_frames: Vec<(usize, usize)> = args.tree_at.iter().enumerate().map(|(i, spec)| {
+            let t = match spec { TreeTime::Seconds(s) => *s, TreeTime::Mark(m) => resolve(m)? };
+            Ok(((t * fps).round() as usize, i))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let max_tree = tree_frames.iter().map(|&(f, _)| f).max().unwrap_or(0);
+        let last_frame = snap_frame.max(start_frame + frames.max(1) - 1).max(max_tree);
+        Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }
 }
 
@@ -739,7 +753,7 @@ fn await_key(
     if app.rt().find(key).is_some() {
         return Ok(false);
     }
-    let deadline = crate::time::now() + std::time::Duration::from_secs_f64(wait_s.max(0.0));
+    let deadline = script::wait_until(crate::time::now(), wait_s)?;
     loop {
         pump(app);
         if app.rt().find(key).is_some() {

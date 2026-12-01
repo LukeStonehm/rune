@@ -80,7 +80,8 @@ fn multi_seat_touch_pointer_and_keyboard_separate_drag_press_from_selection_seri
     assert_eq!(s.latest_input(), Some(CapturedSerial { seat: 1, serial: 99, kind: InputKind::Keyboard }));
     assert_eq!(s.latest_for_surface(100), Some(CapturedSerial { seat: 1, serial: 33, kind: InputKind::Touch }));
 
-    // Pointer leave clears focus; TouchUp and TouchCancel clear active touches.
+    // Pointer leave clears focus; a lifted or cancelled finger (which used to clear an
+    // unbounded per-id map) keeps the last touch-down serial for drag start and changes nothing.
     step(&mut s, SerialEvent::PointerLeave { seat: 2, surface: 200 });
     step(&mut s, SerialEvent::TouchUp { seat: 1, id: 0 });
     step(&mut s, SerialEvent::TouchCancel { seat: 1 });
@@ -125,11 +126,51 @@ fn buffered_keyboard_and_pointer_release_update_selection_serial_without_overwri
     assert_eq!(s.latest_for_surface(70), Some(CapturedSerial { seat: 1, serial: 100, kind: InputKind::Pointer }));
 }
 
+#[test]
+fn latest_activation_input_captures_source_surface_for_keyboard_pointer_and_touch() {
+    use crate::platform::wayland::activation::InputContext;
+
+    let mut s = SerialState::default();
+    step(&mut s, SerialEvent::Capabilities { seat: 1, pointer: true, touch: true, keyboard: true });
+    assert_eq!(s.latest_activation_input(), None);
+
+    // Key press in window A (surface 10) records seat, serial, and window A as requesting surface.
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 300, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 300, source_surface: Some(10) })
+    );
+
+    // Pointer click in window B (surface 20) supersedes with surface 20.
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 20 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 301, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 301, source_surface: Some(20) })
+    );
+
+    // Touch down on surface 30 supersedes with surface 30.
+    step(&mut s, SerialEvent::TouchDown { seat: 1, surface: 30, id: 1, serial: 302 });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 302, source_surface: Some(30) })
+    );
+
+    // Keyboard leave clears keyboard focus so a later key without enter has source_surface: None.
+    step(&mut s, SerialEvent::KeyboardLeave { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 303, pressed: true });
+    assert_eq!(
+        s.latest_activation_input(),
+        Some(InputContext { seat: 1, serial: 303, source_surface: None })
+    );
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
 #[allow(unsafe_code)]
 fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_fds() -> std::io::Result<()> {
-    use std::io::{ErrorKind, Read, Write};
+    use std::io::{ErrorKind, Read};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -138,31 +179,9 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     use wayland_client::Connection;
 
     use crate::platform::wayland::pipe::unix::make_pipe;
+    use crate::platform::wayland::wire_test_support::{push_str, push_u32, send_msg, u32_at};
     use crate::window::wayland_wake;
 
-    fn push_u32(buf: &mut Vec<u8>, v: u32) {
-        buf.extend_from_slice(&v.to_ne_bytes());
-    }
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        let bytes = s.as_bytes();
-        push_u32(buf, (bytes.len() + 1) as u32);
-        buf.extend_from_slice(bytes);
-        buf.push(0);
-        while buf.len() % 4 != 0 {
-            buf.push(0);
-        }
-    }
-    fn u32_at(buf: &[u8], off: usize) -> u32 {
-        u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-    }
-    fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) -> std::io::Result<()> {
-        let total = 8 + payload.len();
-        let mut msg = Vec::with_capacity(total);
-        push_u32(&mut msg, sender_id);
-        push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
-        msg.extend_from_slice(payload);
-        stream.write_all(&msg)
-    }
     fn send_msg_with_fd(
         stream: &UnixStream,
         sender_id: u32,
@@ -180,16 +199,19 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
             iov_base: msg.as_mut_ptr().cast(),
             iov_len: msg.len(),
         };
+        // SAFETY: pure size computation for one `RawFd` ancillary payload.
         let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
         let mut cmsg_buf = [0usize; 8];
         assert!(cmsg_space <= std::mem::size_of_val(&cmsg_buf));
 
+        // SAFETY: `msghdr` is a POD C struct; all-zero bits are valid before initializing fields.
         let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
         hdr.msg_iov = &mut iov;
         hdr.msg_iovlen = 1 as _;
         hdr.msg_control = cmsg_buf.as_mut_ptr().cast();
         hdr.msg_controllen = cmsg_space as _;
 
+        // SAFETY: `cmsg_buf` is aligned to `usize` and verified large enough for `cmsg_space`.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&hdr);
             assert!(!cmsg.is_null());
@@ -204,6 +226,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
         }
 
         loop {
+            // SAFETY: `stream` is a live Unix socket and `hdr` points to live stack/vec buffers.
             let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &hdr, 0) };
             if sent >= 0 {
                 assert_eq!(sent as usize, msg.len());
@@ -218,6 +241,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     fn pipe_saw_eof(read_fd: &OwnedFd) -> bool {
         let mut byte = 0u8;
         loop {
+            // SAFETY: `read_fd` is a live open non-blocking pipe descriptor and `byte` is writable.
             let n = unsafe { libc::read(read_fd.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
             if n == 0 {
                 return true;
@@ -300,7 +324,7 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
 
     let Ok(host) = Connection::from_socket(client) else {
         drop(server_tx);
-        let _ = server_thread.join();
+        server_thread.join().ok();
         return Ok(());
     };
     let mut host_queue = host.new_event_queue::<()>();
@@ -399,6 +423,6 @@ fn real_libwayland_about_to_wait_dispatch_drains_serial_queue_and_closes_keymap_
     drop(host_queue);
     drop(host);
     drop(server_tx);
-    let _ = server_thread.join();
+    server_thread.join().ok();
     Ok(())
 }

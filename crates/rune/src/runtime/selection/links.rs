@@ -217,7 +217,7 @@ impl RuntimeCore {
     /// Node `i`'s border box as drawn this frame (points, x0 y0 x1 y1).
     pub(crate) fn drawn_box(&self, i: usize) -> [f32; 4] {
         self.paint.drawn.get(i).filter(|d| d[2] > 0.0 || d[3] > 0.0)
-            .map_or(self.tree.nodes[i].target, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
+            .map_or_else(|| self.target_box_in_window(i), |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]])
     }
 
     /// Inline font-metric boxes `(x0, y0, x1, y1)` in window points for each `(start, end)` byte
@@ -317,13 +317,21 @@ impl RuntimeCore {
         let px = s / z.max(1e-4);
         let (mut out, mut found) = (Vec::new(), Vec::new());
         for piece in flow.pieces() {
-            let pills = piece.pills(&spec.cold.pills);
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, &pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !said(&pills[k]) { continue; }
-                // A paragraph's pills are its own: the text's is the one whose word starts there.
-                let k = if piece.is_whole() {
+                // Elided and per-paragraph layouts index their own pill slice; map back to spec.
+                let k = if let Some(e) = n.elided {
+                    let Some((orig, _)) = spec.cold.pills.iter().enumerate()
+                        .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                        .nth(k)
+                    else { continue };
+                    orig
+                } else if piece.is_whole() {
                     k
                 } else {
                     let start = piece.content(pills[k].start as usize) as u32;
@@ -443,13 +451,21 @@ impl RuntimeCore {
         let margin = (spec.style.line_px() * s * 4.0).max(128.0);
         let mut found = Vec::new();
         for piece in flow.pieces_in(py - margin, py + margin) {
-            let pills = piece.pills(&spec.cold.pills);
+            let pills_here = piece.pills(&spec.cold.pills);
+            let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
+            let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             found.clear();
-            crate::text::bare_icons(piece.layout, &pills, s, [0.0, piece.y], &mut found);
+            crate::text::bare_icons(piece.layout, pills, s, [0.0, piece.y], &mut found);
             for &(k, at, size) in &found {
                 if !is_replaced(&pills[k]) { continue; }
                 let r = [ox + at[0] / px - scroll_x, oy + at[1] / px, ox + (at[0] + size[0]) / px - scroll_x, oy + (at[1] + size[1]) / px];
                 if contains(r, ux, uy) {
+                    if let Some(e) = n.elided {
+                        return spec.cold.pills.iter().enumerate()
+                            .filter(|(_, p)| e.pill_range(p.start as usize, p.end as usize).is_some())
+                            .nth(k)
+                            .map(|(orig, _)| orig);
+                    }
                     if piece.is_whole() { return Some(k); }
                     let start = piece.content(pills[k].start as usize) as u32;
                     return spec.cold.pills.iter().position(|p| p.start == start && is_replaced(p));
@@ -784,7 +800,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             let Some(spec) = n.text.as_ref().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.span_inline_boxes(
@@ -819,7 +835,7 @@ impl RuntimeCore {
         let mut visit = |i: usize| {
             let n = &nodes[i];
             if !n.text.as_ref().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
-            if !n.parent.is_none_or(|p| super::in_scope(&nodes[p].path, scope)) {
+            if !super::in_scope(&n.path, scope) {
                 return;
             }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {

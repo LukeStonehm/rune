@@ -20,8 +20,6 @@ mod cache;
 mod raster;
 #[cfg(not(target_arch = "wasm32"))]
 mod sandbox;
-#[allow(dead_code)]
-mod wasm_hash;
 #[cfg(target_arch = "wasm32")]
 mod web_worker;
 mod wire;
@@ -162,10 +160,12 @@ impl Client {
     }
 }
 
+type PendingMath = Vec<(Arc<str>, u64)>;
+
 thread_local! {
     /// Sources still rendering that the builds now running drew, each with its finish count as it was
     /// drawn, innermost build last (`collect`).
-    static COLLECTING: std::cell::RefCell<Vec<Vec<(Arc<str>, u64)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
     static ROWS: std::cell::RefCell<Rows> = std::cell::RefCell::new(Rows::default());
 }
 
@@ -425,16 +425,4 @@ pub fn eval_wire_for_proof(source: &str) -> Option<Vec<u8>> {
         }
         slot.as_mut()?.eval_wire(source.trim())
     })
-}
-
-/// Host `RM01` wire decoder + rasteriser entry point for external fuzz harnesses treating guest
-/// output bytes as adversarial.
-#[doc(hidden)]
-pub fn decode_and_raster_for_proof(wire_bytes: &[u8], body_pt: f32, ink: Color, scale: f32) -> Option<(u32, u32)> {
-    let dl = wire::decode(wire_bytes)?;
-    let r = raster::rasterize(&dl, body_pt, ink, scale)?;
-    Some((
-        (r.width_pt * scale.clamp(0.5, 3.0)).round() as u32,
-        (r.height_pt * scale.clamp(0.5, 3.0)).round() as u32,
-    ))
 }

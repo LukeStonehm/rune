@@ -108,6 +108,22 @@ pub(crate) fn display_wide_color(id: u32) -> bool {
         .is_some_and(|s| s.canRepresentDisplayGamut(objc2_app_kit::NSDisplayGamut::P3))
 }
 
+/// The usable work area (`NSScreen.visibleFrame`, excluding the menu bar and Dock) of the
+/// connected macOS screen matching `id`, in top-down physical desktop pixels matching
+/// `Display::position` and `Display::size`.
+pub(crate) fn display_work_area(id: u32) -> Option<((i32, i32), (u32, u32))> {
+    let mtm = MainThreadMarker::new()?;
+    let screens = NSScreen::screens(mtm);
+    let primary_height = screens.iter().next()?.frame().size.height;
+    let screen = screens.iter().find(|s| screen_id(s) == id)?;
+    let vf = screen.visibleFrame();
+    Some(crate::window::spec::macos_visible_frame_to_work_area(
+        primary_height,
+        [vf.origin.x, vf.origin.y, vf.size.width, vf.size.height],
+        screen.backingScaleFactor(),
+    ))
+}
+
 /// Connected macOS displays' global top-left point bounds (`CGDisplayBounds`) and backing scale
 /// factors, plus `NSScreen::mainScreen`'s backing scale as the fallback scale.
 pub(crate) fn screen_bounds() -> (Vec<crate::window::placement::MacScreenBounds>, f64) {
@@ -161,9 +177,9 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
     let screens = NSScreen::screens(mtm);
     let pointer = NSEvent::mouseLocation();
     screens.iter().find(|screen| match &options.display {
-        DisplayTarget::UnderPointer => contains_pointer(&screen, pointer),
+        DisplayTarget::UnderPointer => contains_pointer(screen, pointer),
         DisplayTarget::Id(_) | DisplayTarget::Native(_) => {
-            let native = screen_id(&screen);
+            let native = screen_id(screen);
             match options.display {
                 DisplayTarget::Id(ref id) => native == id.0.native_id(),
                 DisplayTarget::Native(crate::NativeDisplayId::MacOS(id)) => native == id,
@@ -171,7 +187,7 @@ fn target_screen(options: &OverlayOptions, previous: Option<u32>) -> Option<objc
             }
         }
         DisplayTarget::Primary => false,
-    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(&s))))
+    }).or_else(|| screens.iter().find(|s| options.display == DisplayTarget::UnderPointer && previous == Some(screen_id(s))))
         .or_else(|| screens.iter().next())
 }
 

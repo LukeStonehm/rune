@@ -9,18 +9,13 @@ use crate::{Acts, ControlSize, Kit, RollingText, State};
 /// and `Large` sits between `Large` (28) and `ExtraLarge` (36). For an `IconButton` the names
 /// match: `Small`, `Regular` and `Large`.
 #[deprecated(note = "use `control_size(ControlSize::..)`: for a Button, Small → Regular, Normal → Large, Large → Large or ExtraLarge; for an IconButton, Small → Small, Normal → Regular, Large → Large")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(deprecated)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
     Small,
+    #[default]
     Normal,
     Large,
-}
-
-#[allow(deprecated)]
-impl Default for ButtonSize {
-    fn default() -> ButtonSize {
-        ButtonSize::Normal
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -184,6 +179,7 @@ pub struct Button {
     icon: Option<&'static Icon>,
     state: State,
     expanded: Option<bool>,
+    pressed: Option<bool>,
     help: Option<String>,
     shortcut: Option<String>,
     show_shortcut: bool,
@@ -213,6 +209,7 @@ impl Button {
             icon: None,
             state: State::Rest,
             expanded: None,
+            pressed: None,
             help: None,
             shortcut: None,
             show_shortcut: false,
@@ -266,20 +263,18 @@ impl Button {
         self.look = Label::Custom(Box::new(f));
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover (`data-expanded`), open or not: ghost variants hold the
     /// pressed fill while open, and assistive technology reads it as expanded or collapsed.
     pub fn expanded(mut self, on: bool) -> Self {
         self.expanded = Some(on);
+        self
+    }
+    /// A toggle, on or not (ARIA `aria-pressed`): ghost variants hold the pressed fill while
+    /// on, as an open menu's trigger does, and assistive technology reads it as pressed, never
+    /// as expanded. For a tool that stays on, or a mode.
+    pub fn pressed(mut self, on: bool) -> Self {
+        self.pressed = Some(on);
         self
     }
     /// Tooltip text shown after the hover delay (`El::help`), and the accessible description.
@@ -336,7 +331,7 @@ impl Button {
         let mut s = skin(k, self.variant);
         let ghostly =
             matches!(self.variant, ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint);
-        if self.expanded == Some(true) && ghostly && self.state != State::Disabled {
+        if (self.expanded == Some(true) || self.pressed == Some(true)) && ghostly && self.state != State::Disabled {
             s.fill = s.pressed;
             if self.variant == ButtonVariant::GhostMuted {
                 (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
@@ -363,6 +358,9 @@ impl Button {
             e = e.help(t);
         }
         e = describe(e, self.help.as_deref(), self.shortcut.as_deref(), self.expanded);
+        if let Some(on) = self.pressed {
+            e = e.checked(on);
+        }
         e = paint(k, e, s, self.state, interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         if let Some(i) = self.icon {
@@ -373,10 +371,10 @@ impl Button {
         e = match self.look {
             Label::Text => {
                 let mut e = e.child(text(self.label).key("label").font(font).color(ink).a11y_hidden());
-                if self.show_shortcut {
-                    if let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty()) {
-                        e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
-                    }
+                if self.show_shortcut
+                    && let Some(sc) = self.shortcut.as_deref().map(format_shortcut).filter(|s| !s.is_empty())
+                {
+                    e = e.child(text(sc).key("shortcut").font(font).color(ink.alpha(ink.a * 0.6)).dir(rune::Direction::Ltr).a11y_hidden());
                 }
                 e
             }
@@ -412,6 +410,7 @@ pub struct IconButton {
     size: Size,
     state: State,
     expanded: Option<bool>,
+    pressed: Option<bool>,
     label: Option<String>,
     help: Option<String>,
     shortcut: Option<String>,
@@ -426,6 +425,7 @@ impl IconButton {
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
             expanded: None,
+            pressed: None,
             label: None,
             help: None,
             shortcut: None,
@@ -447,19 +447,15 @@ impl IconButton {
         self.size = Size::Legacy(s);
         self
     }
-    pub fn state(mut self, s: State) -> Self {
-        self.state = s;
-        self
-    }
-    pub fn disabled(mut self, d: bool) -> Self {
-        if d {
-            self.state = State::Disabled;
-        }
-        self
-    }
+    crate::controls::state_setters!();
     /// The trigger of a menu or popover, open or not (see [`Button::expanded`]).
     pub fn expanded(mut self, on: bool) -> Self {
         self.expanded = Some(on);
+        self
+    }
+    /// A toggle, on or not (see [`Button::pressed`]).
+    pub fn pressed(mut self, on: bool) -> Self {
+        self.pressed = Some(on);
         self
     }
     /// The accessible name (the web's `aria-label`): what the button does, as "Close" or
@@ -518,7 +514,7 @@ impl IconButton {
         if self.state == State::Pressed && self.variant == IconButtonVariant::GhostMuted {
             s.icon = k.c.icon_base;
         }
-        if self.expanded == Some(true) && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted) {
+        if (self.expanded == Some(true) || self.pressed == Some(true)) && matches!(self.variant, IconButtonVariant::Ghost | IconButtonVariant::GhostMuted) {
             s.fill = s.pressed;
             s.icon = if self.variant == IconButtonVariant::GhostMuted { k.c.icon_base } else { s.icon };
         }
@@ -530,6 +526,9 @@ impl IconButton {
         // A help text that names the button isn't read twice as its description.
         let description = self.label.is_some().then_some(self.help.as_deref()).flatten();
         e = describe(e, description, self.shortcut.as_deref(), self.expanded);
+        if let Some(on) = self.pressed {
+            e = e.checked(on);
+        }
         if let Some(l) = self.label.or(self.help) {
             e = e.label(l);
         }

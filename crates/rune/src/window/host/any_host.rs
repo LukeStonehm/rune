@@ -8,6 +8,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::time::Instant;
 use crate::window::file_drop::DROP_SAMPLE;
 use crate::window::state::{Cover, Life, RestEvent, Reveal};
@@ -23,9 +24,11 @@ impl AnyHost for Host {
     fn has_live_wayland_layer(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.needs_wake_on_read())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.needs_wake_on_read())
+                    || w.native.activator.needs_wake_on_read()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -33,9 +36,11 @@ impl AnyHost for Host {
     fn has_pending_platform_events(&self) -> bool {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         return self.wayland
+            && !self.gpu_loss_failed()
             && self.win.as_ref().is_some_and(|w| {
                 w.native.wayland_backdrop.as_ref().is_some_and(|b| b.has_pending_events())
                     || w.native.wayland_present.as_ref().is_some_and(|p| p.has_pending_events())
+                    || w.native.activator.has_pending_events()
             });
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
@@ -44,6 +49,19 @@ impl AnyHost for Host {
     fn primary_selection_lost(&mut self) {
         #[cfg(target_os = "linux")]
         self.app.rt_mut().primary_selection_lost();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    fn primary_text_wanted(&mut self, source: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().primary_text_wanted(source) {
+            use crate::window::DriverBridge;
+            self.app.driver(|rt, app| rt.serve_primary(app));
+            self.clipboard.flush_core(self.app.rt_mut());
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        false
     }
     fn finished(&self) -> bool { self.life.finished() }
     fn has_pending_overlays(&self) -> bool { self.shared.has_overlays() }
@@ -116,8 +134,10 @@ impl AnyHost for Host {
             .chain(self.files.pointer.as_ref().filter(|_| shown.is_some()).map(|_| now + DROP_SAMPLE))
             .chain(shown.and_then(|w| w.cursor.reassert_at(now)))
             .chain(self.rest.deadline())
+            .chain(self.retire.deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
+            .chain(wayland_activation_deadline(win))
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending()))
             .chain(self.window_script.as_ref().and_then(|s| s.next_at()))
             .min()
@@ -128,19 +148,21 @@ impl AnyHost for Host {
     // What reaches the app's state runs in its turn scope (`App::turn_scope`).
     fn terminate(&mut self) { self.in_turn(Self::terminate_in_turn) }
     fn has_quit_request(&self) -> bool { !self.life.finished() && self.app.has_quit_request() }
-    fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop) -> Option<crate::QuitResponse> {
-        self.in_turn(|h| h.quit_request_in_turn(event_loop))
+    fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn vanish(&mut self) {
         if let Some(w) = self.shown_win() { w.hide(); }
     }
+    fn release_window_hook(&mut self) { self.notify_window_released(); }
     #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     fn release_wayland_surface(&mut self) {
         // Drop only `Win` (a11y, Wayland native helpers, `wgpu::Surface`, and `Arc<Window>`) in
         // protocol order while leaving `self.gpu` and `self.app` untouched for fast exit.
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
+            self.notify_window_released();
             self.drop_native_window();
         }
     }
@@ -151,6 +173,10 @@ impl AnyHost for Host {
     }
     fn reopen_hook(&mut self, event_loop: &ActiveEventLoop, has_visible_windows: bool) -> bool {
         self.in_turn(|h| h.reopen_hook_in_turn(event_loop, has_visible_windows))
+    }
+    fn has_power_hook(&self) -> bool { !self.life.finished() && self.app.has_power() }
+    fn power_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        self.in_turn(|h| h.power_hook_in_turn(event_loop, event))
     }
     fn apply_pending(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.apply_pending_in_turn(event_loop)) }
     fn reopen(&mut self, event_loop: &ActiveEventLoop) { self.in_turn(|h| h.reopen_in_turn(event_loop)) }
@@ -165,7 +191,7 @@ impl AnyHost for Host {
         self.in_turn(|h| h.window_event_in_turn(event_loop, id, event))
     }
     fn pointer_motion(&mut self, dx: f64, dy: f64) {
-        if !self.app.rt().pointer_locked() { return; }
+        if !self.app.rt().wants_raw_pointer_motion() { return; }
         self.in_turn(|h| h.pointer_motion_in_turn(dx, dy));
     }
 }
@@ -210,7 +236,7 @@ impl Host {
     fn pointer_motion_in_turn(&mut self, dx: f64, dy: f64) {
         if self.poll_gpu_loss() { return; }
         let Some(w) = self.shown_win() else { return };
-        if !self.app.rt().pointer_locked() || !w.window.has_focus() {
+        if !self.app.rt().wants_raw_pointer_motion() || !w.window.has_focus() {
             return;
         }
         let [mx, my] = crate::window::pointer_lock::scale_motion(
@@ -266,6 +292,8 @@ impl Host {
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
         ))]
         self.sync_poll_pace(now);
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
     }
 
     /// Windows/Linux: whether the window is shown, uncovered, not minimized and not waiting on a
@@ -307,7 +335,7 @@ impl Host {
     /// The runtime's next timer as the loop waits for it and checks it on wake. On Windows and
     /// Linux, a shown uncovered window's sub-frame poll wake snaps to the display's refresh grid
     /// (`poll_pace`) instead of the 60 Hz `TIMER_FRAME` floor.
-    fn poll_deadline(&self) -> Option<Instant> {
+    pub(in crate::window) fn poll_deadline(&self) -> Option<Instant> {
         #[cfg(any(
             target_os = "windows",
             all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
@@ -338,7 +366,10 @@ impl Host {
         self.app.popup_cancel(&mut self.popup);
         self.app.file_dialog_cancel(&mut self.file_dialog);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.wayland_drop_closed();
+        {
+            self.cancel_wayland_activation();
+            self.wayland_drop_closed();
+        }
     }
 
     fn quit_hook_in_turn(&mut self) {
@@ -359,6 +390,14 @@ impl Host {
         self.drain(event_loop, false);
         self.publish();
         handled.load(Ordering::Relaxed)
+    }
+
+    fn power_hook_in_turn(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() { return; }
+        // As an update, so state changes, Tx wakes/requests, and redraws run in the same turn.
+        if !self.app.queue_on_power(event) { return; }
+        self.drain(event_loop, false);
+        self.publish();
     }
 
     fn apply_pending_in_turn(&mut self, event_loop: &ActiveEventLoop) {
@@ -391,6 +430,8 @@ impl Host {
         self.watch_handover(crate::time::now());
         #[cfg(target_os = "windows")]
         self.watch_resize_sync(crate::time::now());
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        self.poll_wayland_activation(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
@@ -436,7 +477,9 @@ impl Host {
             if launcher || self.life.shown() { w.request_redraw(); }
         }
         self.tick_frame_hold(crate::time::now());
-        self.rest_step(RestEvent::Woke { now: crate::time::now() });
+        let now = crate::time::now();
+        self.rest_step(RestEvent::Woke { now });
+        self.retire_due(now);
         if let Some(w) = &mut self.win && !self.life.shown() && w.hidden_pace.take_due(crate::time::now()) {
             w.request_redraw();
         }
@@ -514,7 +557,10 @@ impl Host {
         }
         self.flush_files(event_loop);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        self.poll_wayland_backdrop();
+        {
+            self.poll_wayland_backdrop();
+            self.poll_wayland_activation(crate::time::now());
+        }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`).
         if self.app.rt_mut().follow_font_families() && let Some(w) = &mut self.win {
@@ -559,6 +605,8 @@ impl Host {
         self.meter.waited();
         self.handle_user_event(event_loop, event);
         self.publish();
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
         #[cfg(feature = "frame-profile")]
         if let Some(start) = logged { crate::frame::live_log::wake(start); }
     }
@@ -578,6 +626,8 @@ impl Host {
         if !is_redraw { self.meter.waited(); }
         self.handle_window_event(event_loop, id, event);
         self.publish();
+        #[cfg(target_os = "windows")]
+        self.sync_modal_tick();
         #[cfg(feature = "frame-profile")]
         if let Some(start) = logged { crate::frame::live_log::input(start); }
     }
@@ -617,6 +667,14 @@ fn look_deadline(win: Option<&Win>, life: Life) -> Option<Instant> {
 fn wayland_drop_deadline(win: Option<&Win>) -> Option<Instant> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     return win.and_then(|w| w.native.drop_binding.deadline());
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    { let _ = win; None }
+}
+
+/// When a Wayland window's in-flight `xdg_activation_token_v1` request times out.
+fn wayland_activation_deadline(win: Option<&Win>) -> Option<Instant> {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    return win.and_then(|w| w.native.activator.deadline());
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     { let _ = win; None }
 }

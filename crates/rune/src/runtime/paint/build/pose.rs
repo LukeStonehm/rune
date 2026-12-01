@@ -47,6 +47,7 @@ pub(super) struct FlightDest {
     dxy: [f32; 2],
     anc_off: [f32; 2],
     travel: [f32; 2],
+    root_dy: f32,
 }
 
 /// Sum of `prop::OFFSET` (`live_offset` and `El::offset`) across a node's ancestors in `scene`.
@@ -67,6 +68,7 @@ pub(in crate::runtime) fn ancestor_scene_offset(nodes: &[Node], scene: &Scene, p
 /// Edge delta `rest - end` between where a matched flight lands on screen (under `held` zoom,
 /// ancestor scene offsets `anc_off` and scroll/growth `dxy`) and where its scene path ends.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn flight_rest_delta(
     scene: &Scene,
     n: &Node,
@@ -76,11 +78,12 @@ pub(in crate::runtime) fn flight_rest_delta(
     held: (f32, [f32; 2], [f32; 2]),
     dxy: [f32; 2],
     anc_off: [f32; 2],
+    root_dy: f32,
 ) -> [f32; 4] {
     let (k_d, a_d, a_to) = held;
     if (k_d - 1.0).abs() <= 1e-5
         && a_d == a_to
-        && dxy == [0.0; 2]
+        && dxy == [0.0, root_dy]
         && anc_off == [0.0; 2]
         && (own_sc - 1.0).abs() <= 1e-5
     {
@@ -126,7 +129,7 @@ pub(in crate::runtime) fn flight_rest_delta(
     } else {
         rest_raw
     };
-    [rest[0] - end[0], rest[1] - end[1], rest[2] - end[2], rest[3] - end[3]]
+    [rest[0] - end[0], rest[1] - (end[1] + root_dy), rest[2] - end[2], rest[3] - (end[3] + root_dy)]
 }
 
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
@@ -144,7 +147,9 @@ pub(super) fn flight_frame(
     if row_h >= 0.0 {
         cur[3] = cur[1] + row_h;
     }
-    let delta = flight_rest_delta(scene, n, p.rect, own_sc, row_h, dest.held, dest.dxy, dest.anc_off);
+    cur[1] += dest.root_dy;
+    cur[3] += dest.root_dy;
+    let delta = flight_rest_delta(scene, n, p.rect, own_sc, row_h, dest.held, dest.dxy, dest.anc_off, dest.root_dy);
     if delta == [0.0; 4] {
         return cur;
     }
@@ -216,6 +221,11 @@ impl RuntimeCore {
             }
             if edge == crate::el::StickyEdge::Left { pinh.dx += shift } else { pinh.dy += shift }
             pinh.scroll_rigid((edge != crate::el::StickyEdge::Left) as usize, shift);
+            // A header stuck vertically cancels the viewport scroll offset and pins to the
+            // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
+            if edge != crate::el::StickyEdge::Left && shift != 0.0 && self.paint.inh_cold_of(pinh).snap_phase != 0.0 {
+                pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh)).snap_phase = 0.0;
+            }
             let slot = match edge {
                 crate::el::StickyEdge::Left => 0,
                 crate::el::StickyEdge::Top => 1,
@@ -247,6 +257,7 @@ impl crate::runtime::tracks::MotionState {
         node_id: NodeId,
         node_parent: Option<usize>,
         lifted: bool,
+        root_dy: f32,
         pinh: &mut Inh,
         pcold: &mut InhCold,
     ) -> Option<FlightDest> {
@@ -350,7 +361,7 @@ impl crate::runtime::tracks::MotionState {
             pcold.snap_layer = 0;
             pcold.snap_parent = None;
         }
-        Some(FlightDest { held, dxy, anc_off, travel })
+        Some(FlightDest { held, dxy, anc_off, travel, root_dy })
     }
 
     #[inline(always)]
@@ -368,10 +379,13 @@ impl crate::runtime::tracks::MotionState {
     ) {
         if let Some(track) = self.loop_track(node_id).copied() {
             let node_k = scene.store().node_time_scale(node_id) as f64;
+            let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
             if let Some(dt) = track.frame_interval().filter(|_| track.active(lnow)) {
-                *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
-                let wake = clock + dt;
-                self.arm_loop_wake(wake, now + dt * time_scale as f64);
+                if wall_clock || (time_scale > 0.0 && node_k > 0.0) {
+                    *ambient = Some(ambient.map_or(dt as f32, |a| a.min(dt as f32)));
+                    let wake = clock + dt;
+                    self.arm_loop_wake(wake, now + dt * time_scale as f64);
+                }
             } else if time_scale > 0.0 && node_k > 0.0 {
                 self.mark_loops_active(track.active(lnow));
             }

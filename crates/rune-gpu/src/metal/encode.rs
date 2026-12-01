@@ -93,10 +93,6 @@ pub(super) struct Recorded {
     pub(super) shared: Arc<Shared>,
 }
 
-/// Pipeline caches: accepted and ignored.
-#[derive(Debug)]
-pub(crate) struct Inert;
-
 send_sync!(Rec, Recorded);
 
 impl Rec {
@@ -319,25 +315,20 @@ pub(super) fn zero_shared_texture(texture: &TextureRaw) {
     }
 }
 
-/// Writes tightly packed full-width rows of an idle shared texture starting at row `y`.
-pub(super) fn replace_texture_rows(texture: &TextureRaw, y: u32, rows: &[u8]) {
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    let w = texture.raw.width();
-    let row = w * block as usize;
-    let count = rows.len() / row;
-    if count == 0 { return }
-    replace_texture_rect(texture, 0, y, w as u32, count as u32, &rows[..row * count]);
-}
-
 /// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
-pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) {
-    let Some(block) = texture.format.block_copy_size(None) else { return };
-    if width == 0 || height == 0 { return }
+/// False, writing nothing, for a format without a block size, an empty rectangle, `data` too
+/// short, or a rectangle past the texture's mip 0.
+pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
+    let Some(block) = texture.format.block_copy_size(None) else { return false };
+    if width == 0 || height == 0 { return false }
     let row = width as usize * block as usize;
-    let Some(need) = row.checked_mul(height as usize) else { return };
-    if data.len() < need { return }
-    assert!(x as usize + width as usize <= texture.raw.width(), "rect write past the width of a texture");
-    assert!(y as usize + height as usize <= texture.raw.height(), "rect write past the height of a texture");
+    let Some(need) = row.checked_mul(height as usize) else { return false };
+    if data.len() < need { return false }
+    if (x as usize).checked_add(width as usize).is_none_or(|end| end > texture.raw.width())
+        || (y as usize).checked_add(height as usize).is_none_or(|end| end > texture.raw.height())
+    {
+        return false;
+    }
     let region = MTLRegion {
         origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
         size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
@@ -349,6 +340,7 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
             region, 0, 0, NonNull::from(&data[0]).cast(), bpr, 0,
         );
     }
+    true
 }
 
 /// Writes an arbitrary region of an idle shared texture on the CPU (`Queue::write_texture`).
@@ -630,7 +622,7 @@ impl CommandEncoderInterface for MetalEncoder {
         DispatchCommandBuffer::custom(MetalCommandBuffer(Mutex::new(recorded)))
     }
     fn clear_texture(&self, _: &DispatchTexture, _: &wgpu::ImageSubresourceRange) {
-        super::unsupported!("CommandEncoder::clear_texture")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "CommandEncoder::clear_texture")
     }
     fn clear_buffer(&self, target: &DispatchBuffer, offset: wgpu::BufferAddress, size: Option<wgpu::BufferAddress>) {
         let target = buffer(target);
@@ -647,7 +639,7 @@ impl CommandEncoderInterface for MetalEncoder {
     fn insert_debug_marker(&self, _: &str) {}
     fn push_debug_group(&self, _: &str) {}
     fn pop_debug_group(&self) {}
-    fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) { super::unsupported!("timestamps between passes") }
+    fn write_timestamp(&self, _: &DispatchQuerySet, _: u32) { super::unsupported_call!(self.rec.lock().shared_arc(), "timestamps between passes") }
     fn resolve_query_set(&self, set: &DispatchQuerySet, first: u32, count: u32, destination: &DispatchBuffer, offset: wgpu::BufferAddress) {
         let set = set.as_custom::<QuerySet>().expect("a Metal query set");
         let destination = buffer(destination);
@@ -663,17 +655,13 @@ impl CommandEncoderInterface for MetalEncoder {
         rec.keep([set as _, dst as _]);
     }
     fn mark_acceleration_structures_built<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::Blas>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported!("ray tracing")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
     }
     fn build_acceleration_structures<'a>(&self, _: &mut dyn Iterator<Item = &'a wgpu::BlasBuildEntry<'a>>, _: &mut dyn Iterator<Item = &'a wgpu::Tlas>) {
-        super::unsupported!("ray tracing")
+        super::unsupported_call!(self.rec.lock().shared_arc(), "ray tracing")
     }
     fn transition_resources<'a>(&mut self, _: &mut dyn Iterator<Item = wgpu::wgt::BufferTransition<&'a DispatchBuffer>>,
         _: &mut dyn Iterator<Item = wgpu::wgt::TextureTransition<&'a DispatchTexture>>) {}
 }
 
 impl CommandBufferInterface for MetalCommandBuffer {}
-
-impl PipelineCacheInterface for Inert {
-    fn get_data(&self) -> Option<Vec<u8>> { None }
-}

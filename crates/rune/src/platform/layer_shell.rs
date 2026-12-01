@@ -66,15 +66,40 @@ impl Over {
 /// to tell whether the surface's `wl_output` went away before the sync was answered.
 struct CloseSync;
 
+/// Wire lifecycle of the post-`closed` `wl_display.sync` callback within `State`.
+#[derive(Default)]
+enum CloseSyncState {
+    #[default]
+    Idle,
+    /// Waiting for `wl_callback.done` on this proxy.
+    Pending(WlCallback),
+    /// `wl_callback.done` arrived in this turn's `dispatch_pending`; `turn` finalizes
+    /// `CloseSyncDone` after reconciling any `wl_registry.global_remove` from the same read.
+    Answered,
+}
+
+impl CloseSyncState {
+    #[cfg(test)]
+    fn as_ref(&self) -> Option<&WlCallback> {
+        match self {
+            Self::Pending(cb) => Some(cb),
+            Self::Idle | Self::Answered => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// How far the compositor has got with the surface: its first configure is what makes it
     /// drawable, and closing it is final once confirmed by a sync or output removal.
     readiness: readiness::State,
-    /// Pending `wl_display.sync` callback sent when `zwlr_layer_surface_v1.closed` arrived.
-    close_sync: Option<WlCallback>,
+    /// Post-`zwlr_layer_surface_v1.closed` `wl_display.sync` callback state.
+    close_sync: CloseSyncState,
     /// Which `wl_output` global name this surface belongs to (pinned or following enter/leave).
     output: output_machine::SurfaceOutput,
+    /// Bounded `(wl_output protocol_id, global_name)` fallback shared with `SharedGlobals` so
+    /// `wl_surface.enter` / `leave` still resolves an output a peer surface just released.
+    released_outputs: Option<Arc<globals::ReleasedOutputs>>,
     /// Tracks whether the compositor has answered the last presented frame's `wl_surface.frame`
     /// callback so the overlay never blocks in Mesa's FIFO wait when the surface isn't painted.
     frame: frame_callback::State,
@@ -99,6 +124,7 @@ struct State {
     keyboard: Option<WlKeyboard>,
     xkb: Option<xkbcommon::xkb::State>,
     compose: compose::Slot,
+    escape_cancel: crate::input::dead_key::State,
     mod_state: Option<keyboard::ModState>,
     repeat_seq: crate::machine::Seq,
     repeat: repeat::State,
@@ -121,10 +147,10 @@ impl State {
     fn step_readiness(&mut self, event: readiness::Event, conn: &Connection, qh: &QueueHandle<Self>) {
         for effect in readiness::step(&mut self.readiness, event) {
             let readiness::Effect::SendCloseSync = effect;
-            if let Some(prev) = self.close_sync.take() {
+            if let CloseSyncState::Pending(prev) = std::mem::take(&mut self.close_sync) {
                 conn.backend().destroy_object(&prev.id()).ok();
             }
-            self.close_sync = Some(conn.display().sync(qh, CloseSync));
+            self.close_sync = CloseSyncState::Pending(conn.display().sync(qh, CloseSync));
         }
         if self.readiness.closing() || self.readiness.closed() {
             frame_callback::step(&mut self.frame, frame_callback::Event::Reset);
@@ -134,11 +160,25 @@ impl State {
             self.step_repeat(repeat::Event::Stop);
             self.reset_compose();
         }
-        if self.readiness.closed()
-            && let Some(cb) = self.close_sync.take()
-        {
-            conn.backend().destroy_object(&cb.id()).ok();
+        if self.readiness.closed() {
+            if let CloseSyncState::Pending(cb) = std::mem::take(&mut self.close_sync) {
+                conn.backend().destroy_object(&cb.id()).ok();
+            } else {
+                self.close_sync = CloseSyncState::Idle;
+            }
         }
+    }
+
+    fn resolve_output_name(&self, output: &wayland_client::protocol::wl_output::WlOutput) -> Option<u32> {
+        if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
+            return Some(*name);
+        }
+        if output.is_alive() {
+            // Live foreign `WlOutput` (for example winit's own binding on the shared `wl_display`,
+            // even after `wl_display.delete_id` reuses an earlier client protocol id).
+            return None;
+        }
+        self.released_outputs.as_ref()?.lookup(output.id().protocol_id())
     }
 
     fn reconcile_output(&mut self, globals: &globals::SharedGlobals, qh: &QueueHandle<Self>) {
@@ -162,6 +202,7 @@ impl State {
 
     fn reset_compose(&mut self) {
         self.compose.reset();
+        self.escape_cancel.reset();
     }
 
     fn step_pointer(&mut self, event: pointer::Event) {
@@ -177,6 +218,9 @@ impl State {
     }
     fn emit_key(&mut self, key: u32, pressed: bool, repeat: bool) {
         use winit::platform::scancode::PhysicalKeyExtScancode;
+        // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
+        // nothing below can wrap onto keycode 7 or panic on the addition.
+        let Some(keycode) = keyboard::xkb_keycode(key) else { return };
         let Some(xkb) = &self.xkb else { return };
         let physical = match crate::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -184,9 +228,9 @@ impl State {
         };
         let mods = key_mods(xkb);
         let compose_action = keyboard::compose_action(pressed, repeat, mods);
-        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), key, physical, pressed, repeat);
+        let (text, fallback) = key_event(xkb, self.compose.for_key(compose_action), &mut self.escape_cancel, keycode, physical, pressed, repeat);
         if let Some(code) = physical {
-            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, key).as_deref());
+            let consumed_mods = crate::window::consumed_from(false, mods, text.as_deref(), unmodified_text(xkb, keycode).as_deref());
             self.input.push(Input::Physical(
                 crate::PhysicalInput::Key { key: code, mods, pressed, repeat, text, consumed_mods },
                 fallback,
@@ -239,6 +283,7 @@ impl State {
             if k.version() >= 3 { k.release(); } else { destroy_proxy(&k); }
             self.xkb = None;
             self.compose.clear();
+            self.escape_cancel.reset();
             self.mod_state = None;
             self.step_repeat(repeat::Event::KeyboardGone);
             self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
@@ -262,10 +307,11 @@ fn key_mods(state: &xkbcommon::xkb::State) -> crate::Mods {
     crate::input::key_table::mods_from_keys(active(xkb::MOD_NAME_SHIFT), active(xkb::MOD_NAME_CTRL), active(xkb::MOD_NAME_ALT), active(xkb::MOD_NAME_LOGO))
 }
 
-/// The text `key` types in its current layout with no modifiers (its first shift level).
-fn unmodified_text(state: &xkbcommon::xkb::State, key: u32) -> Option<String> {
+/// The text `code` (an XKB keycode, wire key + 8) types in its current layout with no
+/// modifiers (its first shift level).
+fn unmodified_text(state: &xkbcommon::xkb::State, code: u32) -> Option<String> {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(code);
     let sym = *state.get_keymap().key_get_syms_by_level(code, state.key_get_layout(code), 0).first()?;
     Some(xkb::keysym_to_utf8(sym)).filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
 }
@@ -293,15 +339,18 @@ fn feed_compose(compose: &mut xkbcommon::xkb::compose::State, sym: xkbcommon::xk
 fn key_event(
     state: &xkbcommon::xkb::State,
     compose: Option<&mut xkbcommon::xkb::compose::State>,
-    key: u32,
+    escape_cancel: &mut crate::input::dead_key::State,
+    code: u32,
     physical: Option<crate::PhysicalKeyCode>,
     pressed: bool,
     repeat: bool,
 ) -> (Option<String>, Option<crate::KeyEvent>) {
     use xkbcommon::xkb;
-    let code = xkb::Keycode::new(key + 8);
+    let code = xkb::Keycode::new(code);
     let sym = state.key_get_one_sym(code);
     let mods = key_mods(state);
+    let named = named_keysym(sym.raw());
+    let is_escape = named == Some(crate::Key::Escape);
     let outcome = match (compose, keyboard::compose_action(pressed, repeat, mods)) {
         (Some(compose), keyboard::ComposeAction::Feed) => feed_compose(compose, sym),
         (Some(compose), keyboard::ComposeAction::ResetAndBypass) => {
@@ -310,10 +359,17 @@ fn key_event(
         }
         (_, keyboard::ComposeAction::Bypass) | (None, _) => keyboard::ComposeOutcome::Nothing,
     };
+    if matches!(outcome, keyboard::ComposeOutcome::Cancelled) && is_escape {
+        escape_cancel.arm_swallow_escape();
+        return (None, None);
+    }
+    if escape_cancel.step_escape_swallow(is_escape, pressed, repeat) {
+        return (None, None);
+    }
     let state_utf8 = state.key_get_utf8(code);
     let sym_utf8 = xkb::keysym_to_utf8(sym);
     let text = keyboard::physical_text(pressed, &outcome, &state_utf8, &sym_utf8);
-    let logical = keyboard::key_event_with_compose(outcome, named_keysym(sym.raw()), xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
+    let logical = keyboard::key_event_with_compose(outcome, named, xkb::keysym_to_utf32(sym), state_utf8, mods, physical);
     (text, logical)
 }
 
@@ -362,6 +418,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::Grabbing => Shape::Grabbing,
         Cursor::NotAllowed => Shape::NotAllowed,
         Cursor::Move => Shape::Move,
+        Cursor::AllScroll => Shape::AllScroll,
         Cursor::ResizeColumn => Shape::ColResize,
         Cursor::ResizeRow => Shape::RowResize,
         Cursor::ResizeEw => Shape::EwResize,
@@ -380,6 +437,7 @@ fn shape(c: crate::el::Cursor) -> Shape {
         Cursor::ZoomOut => Shape::ZoomOut,
         Cursor::Help => Shape::Help,
         Cursor::Progress => Shape::Progress,
+        Cursor::Wait => Shape::Wait,
     }
 }
 impl Dispatch<WlCallback, u64> for State {
@@ -393,11 +451,14 @@ impl Dispatch<WlCallback, u64> for State {
     }
 }
 impl Dispatch<WlCallback, CloseSync> for State {
-    fn event(state: &mut Self, _: &WlCallback, event: wl_callback::Event, _: &CloseSync, conn: &Connection, qh: &QueueHandle<Self>) {
-        if matches!(event, wl_callback::Event::Done { .. }) {
+    fn event(state: &mut Self, cb: &WlCallback, event: wl_callback::Event, _: &CloseSync, _: &Connection, _: &QueueHandle<Self>) {
+        if matches!(event, wl_callback::Event::Done { .. })
+            && matches!(&state.close_sync, CloseSyncState::Pending(pending) if pending == cb)
+        {
             // `wl_callback.done` is a destructor event; libwayland already destroyed the proxy.
-            state.close_sync = None;
-            state.step_readiness(readiness::Event::CloseSyncDone, conn, qh);
+            // Defer `CloseSyncDone` until `turn` reconciles `wl_registry.global_remove` events
+            // from this read so an output unplug wins over the sync answer.
+            state.close_sync = CloseSyncState::Answered;
         }
     }
 }
@@ -408,13 +469,13 @@ impl Dispatch<WlSurface, ()> for State {
                 state.step_readiness(readiness::Event::Scale(factor.max(1)), conn, qh);
             }
             wl_surface::Event::Enter { output } => {
-                if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
-                    state.output.enter(*name);
+                if let Some(name) = state.resolve_output_name(&output) {
+                    state.output.enter(name);
                 }
             }
             wl_surface::Event::Leave { output } => {
-                if let Some(globals::OutputGlobal(name)) = output.data::<globals::OutputGlobal>() {
-                    state.output.leave(*name);
+                if let Some(name) = state.resolve_output_name(&output) {
+                    state.output.leave(name);
                 }
             }
             _ => {}

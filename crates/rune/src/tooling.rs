@@ -22,6 +22,7 @@ pub struct AppSpec<S: 'static> {
     pub init: fn() -> S,
     pub view: fn(&S, &mut Cx<S>) -> El,
     /// Named states for snapshots: each modifies the initial state.
+    #[allow(clippy::type_complexity)]
     pub scenes: &'static [(&'static str, fn(&mut S))],
     /// Font files replacing the built-in Inter (empty keeps it), and the sans/mono family names
     /// (CSS lists; defaults to `("Inter", "ui-monospace")` on native, where `ui-monospace` stands
@@ -127,11 +128,52 @@ impl Default for Chrome {
     }
 }
 
+type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
+
 static EXTRA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static APP_ID: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+static TREE_HOOK: std::sync::RwLock<Option<TreeHook>> = std::sync::RwLock::new(None);
 
-/// The application id the window reports to the desktop (Wayland `app_id`, X11 `WM_CLASS`), so
-/// compositors match it to the app's `.desktop` entry, icon and window rules. Call before `run`.
+/// Registers a hook that runs on each element tree JSON (`--tree`, `--tree-at`, `--desktop --tree`)
+/// right before it is written, so a host can attach its own state (such as app-managed focus) to
+/// the dump. Calling this again replaces the previous hook.
+pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(f));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_tree_hook() {
+    *TREE_HOOK.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn apply_tree_hook(tree: &mut Value) {
+    let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook { hook(tree); }
+}
+
+/// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
+/// `.json`, otherwise `<base>.<index>.json`.
+pub(crate) fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
+    if base.extension().is_some_and(|ext| ext == "json") {
+        base.with_extension(format!("{index}.json"))
+    } else {
+        let mut s = base.as_os_str().to_os_string();
+        s.push(format!(".{index}.json"));
+        PathBuf::from(s)
+    }
+}
+
+pub(crate) fn write_tree_file(path: &std::path::Path, text: &str) {
+    if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(path, text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+}
+
+/// The default application id windows report to the desktop (Wayland `app_id`, X11 `WM_CLASS`),
+/// so compositors match them to the app's `.desktop` entry, icon and window rules. Call before
+/// `run`. Override per window with [`App::app_id`](crate::App::app_id) or
+/// [`WindowSpec::app_id`](crate::WindowSpec::app_id).
 pub fn set_app_id(id: &'static str) {
     APP_ID.set(id).ok();
 }
@@ -415,6 +457,9 @@ pub(crate) enum Pos {
     Key(String),
     /// Relative to the last pointer-down position.
     Rel(f32, f32),
+    /// Eased fraction `0.0..=1.0` from the last pointer-down position toward the centre of
+    /// `key`'s shown part, measured when the drag starts and cached in `drag_target`.
+    Toward(String, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -427,10 +472,14 @@ pub(crate) enum Kind {
     Focus(bool),
     /// The app reopened (macOS: its Dock icon clicked).
     Reopen,
+    /// A system power or session-lock transition (`App::on_power`).
+    Power(crate::PowerEvent),
     /// A user-initiated close request (`App::on_close_request`).
     CloseRequest,
-    /// An OS-initiated application quit request (`App::on_quit_request`).
-    QuitRequest,
+    /// An OS-initiated application quit request (`App::on_quit_request` /
+    /// `App::on_quit_request_with_reason`); `None` defaults to `QuitReason::User` and maps to
+    /// `ScriptEvent::QuitRequest`.
+    QuitRequest(Option<crate::QuitReason>),
     /// A link the system opened with the app (`App::on_open_url`).
     OpenUrl(String),
     /// Files the system opened with the app (`App::on_open_files`).
@@ -529,7 +578,7 @@ pub(crate) fn script_input(
         Kind::ButtonUp(b) => core.button_up(app, x, y, *b),
         Kind::KeyUp(k) => { core.key_up(app, k.clone()); }
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
-        Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::CloseRequest | Kind::QuitRequest | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
+        Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Menu(_) | Kind::PopupMenu(_)
         | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
@@ -540,13 +589,29 @@ pub(crate) fn script_input(
 /// part of which is shown is an error, not an event sent to a point nothing is drawn at), the
 /// pointer for a wheel-like event without a point of its own, or an offset from the last press.
 /// The headless host and `--window-script` both land events here.
-pub(crate) fn script_point(rt: &RuntimeCore, e: &Ev, last_down: (f32, f32)) -> Result<(f32, f32), String> {
+pub(crate) fn script_point(
+    rt: &RuntimeCore,
+    e: &Ev,
+    last_down: (f32, f32),
+    drag_target: &mut Option<(f32, f32)>,
+) -> Result<(f32, f32), String> {
     Ok(match &e.pos {
         // A script's points are the window's; the view's are over its zoom.
         Pos::Xy(x, y) => (*x / rt.zoom(), *y / rt.zoom()),
         Pos::Key(key) => rt.find_shown(key)?,
         Pos::Rel(_, _) if e.kind.at_pointer() => rt.pointer().unwrap_or((0.0, 0.0)),
         Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
+        Pos::Toward(key, f) => {
+            let target = match *drag_target {
+                Some(target) => target,
+                None => {
+                    let measured = rt.find_shown(key)?;
+                    *drag_target = Some(measured);
+                    measured
+                }
+            };
+            (last_down.0 + (target.0 - last_down.0) * *f, last_down.1 + (target.1 - last_down.1) * *f)
+        }
     })
 }
 
@@ -619,6 +684,7 @@ impl Ev {
             Pos::Xy(x, y) => ScriptPoint::At(*x, *y),
             Pos::Key(key) => ScriptPoint::Element(key.clone()),
             Pos::Rel(dx, dy) => ScriptPoint::FromDown(*dx, *dy),
+            Pos::Toward(key, _) => ScriptPoint::Toward(key.clone()),
         };
         let pointer = |action| ScriptEvent::Pointer { action, at: at() };
         let event = match &self.kind {
@@ -626,8 +692,10 @@ impl Ev {
             Kind::AwaitKey { key, wait_s } => ScriptEvent::AwaitKey { key: key.clone(), wait_s: *wait_s },
             Kind::Focus(focused) => ScriptEvent::Focus(*focused),
             Kind::Reopen => ScriptEvent::Reopen,
+            Kind::Power(event) => ScriptEvent::Power(*event),
             Kind::CloseRequest => ScriptEvent::CloseRequest,
-            Kind::QuitRequest => ScriptEvent::QuitRequest,
+            Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
+            Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
             Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),
@@ -735,3 +803,9 @@ mod window_tests;
 #[cfg(test)]
 #[path = "tooling/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tooling/tree_at_drag_tests.rs"]
+mod tree_at_drag_tests;
+#[cfg(test)]
+#[path = "tooling/strip_tests.rs"]
+mod strip_tests;

@@ -3,12 +3,14 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg_attr(target_os = "macos", allow(unused_imports))]
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::ModifiersState;
 use winit::window::WindowLevel;
 
 use super::{Host, WindowApp};
+use crate::window::DriverBridge;
 use crate::app::{Activation, WindowRequest};
 use crate::el::Shell;
 use crate::window::chrome::{self, sync_chrome_core};
@@ -74,11 +76,12 @@ pub(in crate::window) fn quit_request_core(
     clipboard: &mut crate::clipboard::Client,
     finished: bool,
     exiting: bool,
+    reason: crate::QuitReason,
 ) -> Option<crate::QuitResponse> {
     if finished || exiting {
         return None;
     }
-    let response = app.run_on_quit_request()?;
+    let response = app.run_on_quit_request(reason)?;
     clipboard.flush_core(app.rt_mut());
     Some(response)
 }
@@ -202,10 +205,72 @@ impl Host {
 
     pub(in crate::window) fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
         self.resize_anchor = anchor;
+        self.app.rt_mut().host.set_resize_anchor(anchor);
         #[cfg(target_os = "macos")]
         if let Some(surface) = self.win.as_ref().and_then(|w| w.surface.as_ref()) {
             crate::platform::macos::set_contents_gravity(surface, anchor);
         }
+    }
+
+    pub(in crate::window) fn set_size_limits(&mut self, limits: crate::window::spec::WindowSizeLimits) {
+        let prev = self.options.size_limits(self.geometry.min_size);
+        limits.apply_to_options(&mut self.options);
+        let next = self.options.size_limits(self.geometry.min_size);
+        let Some(w) = &mut self.win else { return };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if w.native.float_on_open.is_locked() {
+            // Keep the fixed opening limits until `float_on_open::release` runs after the
+            // mapping frame callback; release reads the updated `self.options` limits.
+            return;
+        }
+        let (count, ops) = crate::window::spec::plan_size_limit_ops(prev, next);
+        if count == 0 { return; }
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &w.native.panel {
+            panel.set_size_limits(&ops[..count]);
+        }
+        for &op in &ops[..count] {
+            match op {
+                crate::window::spec::SizeLimitOp::Min((min_w, min_h)) => {
+                    w.window.set_min_inner_size(Some(winit::dpi::LogicalSize::new(min_w, min_h)));
+                }
+                crate::window::spec::SizeLimitOp::Max(max) => {
+                    w.window.set_max_inner_size(max.map(|(max_w, max_h)| winit::dpi::LogicalSize::new(max_w, max_h)));
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if self.wayland {
+            // Ensure the pending `xdg_toplevel` size-limit state commits even while idle.
+            w.presented = None;
+            #[cfg(target_os = "linux")]
+            w.native.mode.commit_surface();
+        }
+    }
+
+    pub(in crate::window) fn set_aspect_ratio(&mut self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.aspect_ratio = ratio;
+        let Some(w) = &mut self.win else { return };
+        #[cfg(target_os = "macos")]
+        w.native.aspect_ratio.set(&w.window, ratio);
+        #[cfg(target_os = "windows")]
+        if let Some(guard) = &w.native.aspect_ratio {
+            guard.set(ratio);
+        } else if let Some(r) = ratio {
+            w.native.aspect_ratio = crate::platform::win32::AspectRatio::install(&w.window, r);
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        if !self.wayland {
+            crate::platform::x11::aspect_ratio::set_aspect_ratio(&w.window, ratio);
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android")),
+        )))]
+        let _ = w;
+
     }
 
     /// Whether this window is currently idle and eligible to defer a redraw for `Tx::hold_frame`.
@@ -318,11 +383,11 @@ impl Host {
         if let Some(after) = requests.quit {
             // Quitting from now on: a close later in this turn closes for the quit.
             // `Windows::exiting` carries out its effects.
-            let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+            let suppress = crate::quit::start_programmatic_quit(after);
             // A tracking menu holds the event loop until it ends.
             self.app.popup_cancel(&mut self.popup);
             self.app.file_dialog_cancel(&mut self.file_dialog);
-            if !crate::quit::programmatic_quit() {
+            if !suppress {
                 event_loop.exit();
             }
             return;
@@ -448,7 +513,18 @@ impl Host {
         self.show_title();
         self.apply_tx_color_scheme();
         self.apply_tx_resize_anchor();
-        if !self.gpu_loss_failed() { self.apply_tx_window_backdrop(); }
+        self.apply_tx_size_limits();
+        self.apply_tx_aspect_ratio();
+
+        if !self.gpu_loss_failed() {
+            self.apply_tx_window_backdrop();
+            if self.life.shown() && let Some(w) = &mut self.win {
+                let focused = w.window.has_focus();
+                let rt = self.app.rt_mut();
+                w.apply_pointer_lock_core(rt, focused);
+                w.apply_cursor_core(rt, focused);
+            }
+        }
         if self.app.rt_mut().take_toggle_maximized() && let Some(w) = self.shown_win() {
             w.toggle_maximized();
             #[cfg(target_os = "windows")]
@@ -479,10 +555,10 @@ impl Host {
         for _ in 0..8 {
             match take_shell_action(self.app.rt_mut()) {
                 ShellCloseAction::Quit(after) => {
-                    let _ = crate::quit::send(crate::quit::Event::Start { ending: false, after });
+                    let suppress = crate::quit::start_programmatic_quit(after);
                     self.app.popup_cancel(&mut self.popup);
                     self.app.file_dialog_cancel(&mut self.file_dialog);
-                    if !crate::quit::programmatic_quit() {
+                    if !suppress {
                         event_loop.exit();
                     }
                 }
@@ -599,7 +675,7 @@ impl Host {
                 .map(|p| self.pacing_config.apply(p));
         }
         if was {
-            self.app.rt_mut().settle_all();
+            self.app.rt_mut().settle_reveal();
             l.request_redraw();
             self.reset_frame_hold();
         } else if self.app.rt().stale() {
@@ -619,6 +695,16 @@ impl Host {
         }
     }
 
+    /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
+    /// rested window, the staging chunks it held are trimmed too.
+    pub(in crate::window) fn retire_due(&mut self, now: crate::time::Instant) {
+        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
+            && let Some((_, renderer)) = &mut self.gpu
+        {
+            renderer.trim_uploads();
+        }
+    }
+
     fn give_back(&mut self, all: bool) {
         if all && !self.launcher() {
             self.app.rt_mut().drop_images();
@@ -626,22 +712,9 @@ impl Host {
         self.app.rt_mut().rest();
         self.app.run_on_rest();
         if let Some((gpu, renderer)) = &mut self.gpu {
-            // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
-            // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
-            // when recyclable oversized chunks are in flight; ordinary Windows/Linux windows skip
-            // polling to avoid the 4-9 ms Iris Xe post-poll penalty.
-            if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
-            }
-            let rt = self.app.rt_mut();
-            renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
-            // Out of sight, what the last frame used goes too, and the staging chunks: an empty
-            // submission and a wait land those frees now.
-            if all {
-                gpu.queue.submit(std::iter::empty());
-                rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).ok();
-                renderer.trim_uploads();
-            }
+            // Out of sight, what the last frame used goes too, and the staging chunks, without
+            // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
+            self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now());
         }
         crate::window::rest::maybe_trim_heap();
     }
