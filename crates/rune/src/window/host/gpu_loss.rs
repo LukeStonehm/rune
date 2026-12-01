@@ -519,7 +519,7 @@ impl Drop for Host {
         self.notify_window_released();
         // A finished secondary host can be removed with its native window still attached.
         #[cfg(target_os = "linux")]
-        self.app.rt_mut().finish_launches_without_token();
+        self.detach_launch_source();
         self.terminal_loss.disconnect_wake();
         self.terminal_loss.prepare_clean_gpu_drop(self.gpu.as_ref().map(|(g, _)| g));
         // What a give-back left in flight on a device another window or overlay keeps gets one

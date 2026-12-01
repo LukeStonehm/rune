@@ -120,7 +120,12 @@ impl AnyHost for Host {
         let video_opaque = win.and_then(|w| w.native.video_layers.opaque_deadline());
         #[cfg(not(target_os = "windows"))]
         let video_opaque = None;
+        #[cfg(target_os = "linux")]
+        let link_launch = self.app.rt().host.link_launcher.deadline();
+        #[cfg(not(target_os = "linux"))]
+        let link_launch = None;
         runtime.into_iter()
+            .chain(link_launch)
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)
@@ -163,7 +168,9 @@ impl AnyHost for Host {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland {
             self.notify_window_released();
-            self.drop_native_window();
+            #[cfg(target_os = "linux")]
+            self.detach_launch_source();
+            self.win = None;
         }
     }
     fn cancel_menus(&mut self) { self.in_turn(Self::cancel_menus_in_turn) }
@@ -432,6 +439,11 @@ impl Host {
         self.watch_resize_sync(crate::time::now());
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.poll_wayland_activation(crate::time::now());
+        #[cfg(target_os = "linux")]
+        if self.app.rt_mut().expire_launches(crate::time::now()) {
+            self.drain(event_loop, true);
+            self.publish();
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if let Some(attempt) = self.win.as_ref().and_then(|w| w.native.drop_binding.grace_attempt())
             && self.win.as_ref().and_then(|w| w.native.drop_binding.deadline()).is_some_and(|due| due <= crate::time::now())
@@ -616,6 +628,7 @@ impl Host {
         if let WindowEvent::ActivationTokenDone { serial, token } = event {
             if self.app.rt_mut().launch_token_done(serial, &token.into_raw()) {
                 self.drain(event_loop, true);
+                self.publish();
             }
             return;
         }

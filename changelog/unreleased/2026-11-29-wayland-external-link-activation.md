@@ -1,1 +1,1 @@
-- Opening a link from a Wayland window now passes the originating interaction's activation token to `xdg-open`, so KDE can bring an already-running browser forward. The link still opens if its window closes before the token arrives.
+- Opening a link from a Wayland window now requests an activation token using the window's latest input when available and passes it to `xdg-open`, so KDE can bring an already-running browser forward. If the window closes or the request times out, Rune opens the link without waiting for the token.
